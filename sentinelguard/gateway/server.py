@@ -23,7 +23,12 @@ from sentinelguard.gateway.admin import (
     GatewayAdminStore,
     gateway_admin_store,
 )
-from sentinelguard.gateway.config import GatewayConfig, normalize_policy_actions
+from sentinelguard.gateway.config import (
+    ALLOWED_POLICY_ACTIONS,
+    ALLOWED_POLICY_CATEGORIES,
+    GatewayConfig,
+    normalize_policy_actions,
+)
 from sentinelguard.gateway.guardrails import (
     apply_gateway_guardrails,
     guardrail_summary,
@@ -32,6 +37,7 @@ from sentinelguard.gateway.guardrails import (
     resolve_sensitive_session_key,
     sensitive_session_active,
     sensitive_route_store,
+    simulate_gateway_policy,
     unknown_requested_guardrails,
 )
 from sentinelguard.gateway.nemo import check_chat_text
@@ -385,6 +391,57 @@ def create_gateway_app(
                     "Gateway client not found",
                 )
             return {"client": _with_usage(client, usage_store)}
+
+        @app.post("/admin/api/clients/{client_id}/policy/simulate")
+        async def admin_simulate_policy(client_id: str, request: Request):
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            client = admin_store.get_client(client_id)
+            if client is None or not identity.can_access(client["tenant_id"], client["team_id"]):
+                raise HTTPException(status_code=404, detail="Gateway client not found")
+
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 64 * 1024:
+                    raise HTTPException(status_code=413, detail="Policy simulation body is too large")
+                body.extend(chunk)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, RecursionError):
+                raise HTTPException(status_code=400, detail="Expected a JSON object") from None
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="Expected a JSON object")
+
+            direction = payload.get("direction", "prompt")
+            text = payload.get("text")
+            prompt = payload.get("prompt")
+            if direction not in ("prompt", "output"):
+                raise HTTPException(status_code=400, detail="Direction must be prompt or output")
+            if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+                raise HTTPException(status_code=400, detail="Provide 1–8,000 characters of sample text")
+            if prompt is not None and (
+                direction != "output" or not isinstance(prompt, str) or len(prompt) > 8000
+            ):
+                raise HTTPException(status_code=400, detail="Prompt context is supported for output and limited to 8,000 characters")
+            try:
+                text.encode("utf-8")
+                if prompt is not None:
+                    prompt.encode("utf-8")
+            except UnicodeEncodeError:
+                raise HTTPException(status_code=400, detail="Sample text must be valid Unicode") from None
+            draft = payload.get("policy_actions")
+            if not isinstance(draft, dict) or any(
+                category not in ALLOWED_POLICY_CATEGORIES
+                or not isinstance(action, str)
+                or action not in ALLOWED_POLICY_ACTIONS
+                for category, action in draft.items()
+            ):
+                raise HTTPException(status_code=400, detail="Provide a policy_actions object with supported categories and actions")
+            result = await simulate_gateway_policy(
+                guard, text, config, direction=direction, prompt=prompt,
+                current=GatewayClient(key_id=client_id, policy_actions=client["policy_actions"]),
+                draft=GatewayClient(key_id=client_id, policy_actions=draft),
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
         @app.post("/admin/api/clients/{client_id}/rotate")
         async def admin_rotate_client(client_id: str, request: Request):
@@ -1648,7 +1705,7 @@ def _admin_html() -> str:
     h1 { font-size: 22px; margin: 0; }
     h2 { font-size: 16px; margin: 0 0 12px; }
     p { color: var(--muted); margin: 6px 0 0; }
-    button, input, select {
+    button, input, select, textarea {
       font: inherit;
     }
     button {
@@ -1663,7 +1720,7 @@ def _admin_html() -> str:
     button.primary:hover { background: var(--accent-dark); }
     button.danger { color: var(--danger); border-color: #f2b8b5; }
     button:disabled { cursor: not-allowed; opacity: .55; }
-    input, select {
+    input, select, textarea {
       width: 100%;
       min-height: 38px;
       border: 1px solid var(--line);
@@ -1673,6 +1730,8 @@ def _admin_html() -> str:
       color: var(--text);
     }
     label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+    textarea { resize: vertical; }
+    .preview-text { margin: 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); font-size: 13px; vertical-align: top; }
     th { color: var(--muted); font-weight: 700; }
@@ -1798,6 +1857,51 @@ def _admin_html() -> str:
         </div>
       </section>
 
+      <section id="policySimulator" class="panel stack admin-action hidden">
+        <div>
+          <h2>Policy simulator</h2>
+          <p>Compare the saved policy with the unsaved choices in Update Selected Client. Use synthetic text.</p>
+        </div>
+        <form id="simulatePolicyForm" class="stack">
+          <label>Evaluate
+            <select id="simulationDirection">
+              <option value="prompt">Model input</option>
+              <option value="output">Model output</option>
+            </select>
+          </label>
+          <label id="simulationPromptField" class="hidden">Original prompt (optional)
+            <textarea id="simulationPrompt" rows="2" maxlength="8000"></textarea>
+          </label>
+          <label>Sample text
+            <textarea id="simulationText" rows="4" maxlength="8000" required></textarea>
+          </label>
+          <div class="actions"><button id="simulatePolicyBtn" type="submit">Run simulation</button></div>
+          <p id="simulationStatus" class="muted" role="status"></p>
+        </form>
+        <div id="simulationResult" class="stack hidden">
+          <div class="grid two">
+            <div class="stack">
+              <h2>Saved policy</h2>
+              <table><tbody id="simulationCurrent"></tbody></table>
+              <pre id="simulationCurrentText" class="preview-text hidden"></pre>
+            </div>
+            <div class="stack">
+              <h2>Draft policy</h2>
+              <table><tbody id="simulationDraft"></tbody></table>
+              <pre id="simulationDraftText" class="preview-text hidden"></pre>
+            </div>
+          </div>
+          <h2>Scanner trace</h2>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Scanner</th><th>Category</th><th>Result</th><th>Risk</th></tr></thead>
+              <tbody id="simulationScanners"></tbody>
+            </table>
+          </div>
+          <p id="simulationCoverage" class="muted"></p>
+        </div>
+      </section>
+
       <section class="panel stack admin-action">
         <h2>Create Client Token</h2>
         <form id="createForm" class="stack">
@@ -1880,6 +1984,7 @@ def _admin_html() -> str:
       ['audit', 'Audit and allow'],
       ['allow', 'Allow'],
     ];
+    let simulationVersion = 0;
 
     async function api(path, options = {}) {
       const response = await fetch(path, {
@@ -1896,6 +2001,9 @@ def _admin_html() -> str:
     }
 
     function showLogin() {
+      resetPolicySimulation();
+      $('simulationText').value = '';
+      $('simulationPrompt').value = '';
       $('loginView').classList.remove('hidden');
       $('appView').classList.add('hidden');
     }
@@ -2012,6 +2120,8 @@ def _admin_html() -> str:
 
     function populateEditForm(client) {
       const editable = Boolean(client && client.managed && canManageKeys());
+      resetPolicySimulation();
+      $('policySimulator').classList.toggle('hidden', !editable);
       $('editModels').value = client ? ((client.allowed_models || []).join(', ') || '*') : '';
       $('editTenant').value = client?.tenant_id || '';
       $('editTeam').value = client?.team_id || '';
@@ -2249,6 +2359,84 @@ def _admin_html() -> str:
     function policyControlId(prefix, key) {
       return `${prefix}Policy${key.charAt(0).toUpperCase()}${key.slice(1)}`;
     }
+
+    function resetPolicySimulation() {
+      simulationVersion++;
+      $('simulationResult').classList.add('hidden');
+      for (const id of ['simulationCurrent', 'simulationDraft', 'simulationCurrentText',
+                        'simulationDraftText', 'simulationScanners', 'simulationCoverage',
+                        'simulationStatus']) {
+        $(id).replaceChildren();
+      }
+      $('simulatePolicyBtn').disabled = false;
+    }
+
+    function renderSimulatedDecision(id, decision) {
+      const guardrails = decision.guardrails.map((entry) =>
+        entry.name + ' · ' + entry.mode + ' · ' + entry.action);
+      $(id).innerHTML = rows({
+        'Decision': decision.action,
+        'Stage': decision.stage,
+        'Risk': decision.highest_risk,
+        'Route constraint': decision.route_constraint,
+        'Matched policy actions': mapText(decision.matched_category_actions),
+        'Guardrail decisions': guardrails.join(', ') || 'None active',
+        'Reason codes': decision.reason_codes.join(', ') || 'None',
+      });
+      const preview = $(id + 'Text');
+      preview.textContent = decision.sanitized_text || '';
+      preview.classList.toggle('hidden', !preview.textContent);
+      preview.setAttribute('aria-label', 'Sanitized output preview');
+    }
+
+    $('simulationDirection').addEventListener('change', () => {
+      $('simulationPromptField').classList.toggle('hidden', $('simulationDirection').value !== 'output');
+      resetPolicySimulation();
+    });
+    $('simulationText').addEventListener('input', resetPolicySimulation);
+    $('simulationPrompt').addEventListener('input', resetPolicySimulation);
+    $('editForm').addEventListener('change', resetPolicySimulation);
+
+    $('simulatePolicyForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!state.selected?.managed || !canManageKeys()) return;
+      resetPolicySimulation();
+      const version = simulationVersion;
+      const direction = $('simulationDirection').value;
+      $('simulatePolicyBtn').disabled = true;
+      $('simulationStatus').textContent = 'Evaluating sample…';
+      try {
+        const result = await api('/admin/api/clients/' + encodeURIComponent(state.selected.id) + '/policy/simulate', {
+          method: 'POST',
+          body: JSON.stringify({
+            direction,
+            text: $('simulationText').value,
+            prompt: direction === 'output' ? $('simulationPrompt').value : null,
+            policy_actions: readPolicyForm('edit'),
+          }),
+        });
+        if (version !== simulationVersion) return;
+        renderSimulatedDecision('simulationCurrent', result.current);
+        renderSimulatedDecision('simulationDraft', result.draft);
+        for (const scanner of result.scan.scanners) {
+          const row = $('simulationScanners').insertRow();
+          for (const value of [scanner.name, scanner.category, scanner.status, scanner.risk_level]) {
+            row.insertCell().textContent = value;
+          }
+        }
+        const skipped = result.skipped_scanners.concat(result.nemo_skipped ? ['NeMo'] : []);
+        $('simulationCoverage').textContent =
+          'Local native text checks. Provider routing and MCP approvals are outside this preview.' +
+          (skipped.length ? ' Skipped checks: ' + skipped.join(', ') + '.' : '') +
+          (result.sanitization_enabled ? '' : ' Gateway text replacement is disabled.');
+        $('simulationStatus').textContent = 'Simulation complete. No policy changes saved.';
+        $('simulationResult').classList.remove('hidden');
+      } catch (error) {
+        if (version === simulationVersion) $('simulationStatus').textContent = error.message;
+      } finally {
+        if (version === simulationVersion) $('simulatePolicyBtn').disabled = false;
+      }
+    });
 
     function populatePolicyForm(prefix, policy) {
       policyFields.forEach((key) => {

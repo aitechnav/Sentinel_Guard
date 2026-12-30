@@ -516,6 +516,21 @@ class TestGatewayStableManagementApi:
 
 
 class TestGatewayGuardrailApi:
+    @pytest.mark.asyncio
+    async def test_policy_preview_excludes_network_scanner(self, monkeypatch):
+        from sentinelguard.scanners.output.url_reachability import URLReachabilityScanner
+
+        def network_scan(*args, **kwargs):
+            pytest.fail("The simulator must not send sample URLs to an external service")
+
+        monkeypatch.setattr(URLReachabilityScanner, "scan", network_scan)
+        scanner = URLReachabilityScanner()
+        guard = SentinelGuard(GuardConfig.preset_empty(), output_scanners=[scanner])
+        result, skipped = await guard.preview_scan_async("https://example.test", direction="output")
+        assert result.results == []
+        assert skipped == ["url_reachability"]
+        assert guard.output_scanner_names == ["url_reachability"]
+
     def test_guardrails_apply_endpoint_returns_named_decision(self, monkeypatch):
         fastapi_testclient = pytest.importorskip("fastapi.testclient")
 

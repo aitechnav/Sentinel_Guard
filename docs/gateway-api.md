@@ -126,6 +126,7 @@ POST /admin/api/users
 GET  /admin/api/clients
 POST /admin/api/clients
 PATCH /admin/api/clients/{client_id}
+POST /admin/api/clients/{client_id}/policy/simulate
 POST /admin/api/clients/{client_id}/rotate
 GET  /admin/api/clients/{client_id}/usage
 ```
@@ -140,6 +141,14 @@ Supply `username`, `password`, `role` (`admin`, `member`, or `viewer`),
 resources across scopes. A team admin can create, update, disable, and rotate
 managed client tokens and manage provider credentials within the assigned
 tenant and team. Members and viewers have scoped, read-only access.
+
+To preview a draft, POST `direction` (`prompt` or `output`), `text`, and a
+`policy_actions` object to the simulation route. Include `prompt` as optional
+context for an output preview. The policy object is the full draft set of
+client overrides. Use an empty object to test gateway defaults. The caller
+must be an owner or an admin in the client's team. The response compares the
+saved and draft decisions and includes the shared scan trace. The request
+leaves the saved policy in place.
 
 Client tokens created from the dashboard are stored as hashes. The raw `sgw_...`
 token is returned only when it is created or rotated.

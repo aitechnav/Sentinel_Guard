@@ -159,6 +159,23 @@ another app should audit PII or block PCI data. Supported actions are `block`,
 `redact`, `audit`, and `allow` for attack, secret, PII, PCI, PHI, and other
 scanner categories.
 
+### Simulate a client policy before saving
+
+Select a dashboard-managed client, change its policy actions in **Update
+Selected Client**, then choose **Run simulation** in **Policy simulator**.
+Owners and team admins can simulate policies on clients they manage. The
+simulator compares the saved settings with the unsaved settings using the
+same sample and one scan. Select **Model input** to check sample input or
+**Model output** to check a pasted response. An output test can include the
+original prompt for context-sensitive scanners.
+
+The trace includes the active guardrails and their modes, scanner results,
+matched policy actions, final decision, and any sanitized text that the live
+configuration would apply. Use synthetic samples. The preview covers built-in
+local text checks, and reports skipped URL reachability, custom scanners, or
+NeMo checks when applicable. It does not exercise model routing, MCP
+approvals, or live traffic metrics. **Save changes** is a separate action.
+
 Admins can update upstream provider API keys from the dashboard when encrypted
 provider-secret storage is enabled. Set one stable encryption key on the
 gateway process:

@@ -5,8 +5,10 @@ import sqlite3
 import pytest
 
 from sentinelguard.core.config import GuardConfig
+from sentinelguard.core.guard import SentinelGuard
+from sentinelguard.core.scanner import AggregatedResult, RiskLevel, ScanResult
 from sentinelguard.gateway.admin import ADMIN_COOKIE_NAME, GatewayAdminStore, _hash_password
-from sentinelguard.gateway.config import GatewayConfig, ProviderConfig
+from sentinelguard.gateway.config import GatewayConfig, NemoGuardrailsConfig, ProviderConfig
 from sentinelguard.gateway.server import create_gateway_app
 
 
@@ -168,6 +170,85 @@ def test_team_admin_can_write_only_its_provider_credential(tenant_gateway, monke
     assert "stored-test-key" not in updated.text
     assert "acme" not in globex.get("/admin/api/providers").text
     assert owner.delete("/admin/api/providers/acme/secret").status_code == 200
+
+
+def test_team_policy_simulation_compares_without_saving_or_forwarding(tenant_gateway, monkeypatch):
+    config, owner, login = tenant_gateway
+    config.nemo_guardrails = NemoGuardrailsConfig(
+        base_url="http://checks.internal", config_id="configured", model="checks"
+    )
+    acme = login("acme-admin")
+    globex = login("globex-admin")
+    member = login("acme-member")
+    creation = acme.post(
+        "/admin/api/clients",
+        json={"name": "preview-client", "policy_actions": {"pii": "block"}},
+    )
+    client_id = creation.json()["client"]["id"]
+    path = f"/admin/api/clients/{client_id}/policy/simulate"
+    scans = []
+
+    async def scan(self, text, *, direction, prompt):
+        scans.append((text, direction, prompt))
+        return AggregatedResult(
+            is_valid=False,
+            failed_scanners=["pii"],
+            results=[
+                ScanResult(
+                    is_valid=False,
+                    risk_level=RiskLevel.HIGH,
+                    score=1.0,
+                    scanner_name="pii",
+                    details={"secret_fixture": "should not be returned"},
+                )
+            ],
+            sanitized_output="Contact [REDACTED]",
+        ), ["url_reachability"]
+
+    def live_side_effect(*args, **kwargs):
+        pytest.fail("Simulation must not record live events or forward traffic")
+
+    monkeypatch.setattr(SentinelGuard, "preview_scan_async", scan)
+    monkeypatch.setattr("sentinelguard.gateway.guardrails.record_scan", live_side_effect)
+    monkeypatch.setattr("sentinelguard.gateway.guardrails.emit_gateway_event", live_side_effect)
+    monkeypatch.setattr(
+        "sentinelguard.gateway.server.forward_chat_completion_with_failover", live_side_effect
+    )
+    monkeypatch.setattr("sentinelguard.gateway.server.check_chat_text", live_side_effect)
+    payload = {
+        "direction": "output",
+        "text": "Contact fixture@example.test",
+        "prompt": "Show the sample contact.",
+        "policy_actions": {"pii": "redact"},
+    }
+    assert globex.post(path, json=payload).status_code == 404
+    assert member.post(path, json=payload).status_code == 403
+    assert scans == []
+
+    response = acme.post(path, json=payload)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert "fixture@example.test" not in response.text
+    assert "secret_fixture" not in response.text
+    result = response.json()
+    assert result["stage"] == "post_call"
+    assert result["current"]["action"] == "block"
+    assert result["draft"]["action"] == "redact"
+    assert result["draft"]["matched_category_actions"] == {"pii": "redact"}
+    assert result["draft"]["sanitized_text"] == "Contact [REDACTED]"
+    assert result["draft"]["guardrails"][0]["enforced"] is True
+    assert result["scan"]["scanners"][0]["name"] == "pii"
+    assert result["skipped_scanners"] == ["url_reachability"]
+    assert result["nemo_skipped"] is True
+    assert scans == [(payload["text"], "output", payload["prompt"])]
+    assert owner.get(f"/admin/api/clients/{client_id}/usage").json()["client"][
+        "policy_actions"
+    ] == {"pii": "block"}
+    assert (
+        acme.post(path, json={**payload, "policy_actions": {"pii": "unrecognized"}}).status_code
+        == 400
+    )
+    assert 'id="policySimulator"' in acme.get("/admin").text
 
 
 def test_chat_does_not_reuse_another_tenants_credentials_or_cache(tenant_gateway, monkeypatch):
