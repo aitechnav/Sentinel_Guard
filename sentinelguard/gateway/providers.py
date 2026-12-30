@@ -254,6 +254,7 @@ async def forward_chat_completion_with_failover(
     config: GatewayConfig,
     *,
     route_constraint: str = "any",
+    scope: Optional[tuple[Optional[str], Optional[str]]] = None,
 ) -> ForwardResult:
     """Forward a chat completion request using provider-pool failover.
 
@@ -266,6 +267,7 @@ async def forward_chat_completion_with_failover(
         config,
         route_constraint=route_constraint,
         requested_model=requested_model,
+        scope=scope,
     )
     if not candidates:
         body = {
@@ -379,10 +381,15 @@ def effective_provider(config: GatewayConfig) -> str:
     return _normalize_provider(config.provider)
 
 
-def configured_providers(config: GatewayConfig) -> list[ProviderConfig]:
+def configured_providers(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> list[ProviderConfig]:
     """Return configured provider candidates, preserving single-provider compatibility."""
     if config.providers:
-        providers = [provider for provider in config.providers if provider.enabled]
+        providers = [
+            provider for provider in config.providers
+            if provider.enabled and (scope is None or _provider_in_scope(provider, *scope))
+        ]
         return _with_dashboard_provider_secrets(config, providers)
     providers = [
         ProviderConfig(
@@ -422,11 +429,21 @@ def _with_dashboard_provider_secrets(
         return providers
 
 
+def _provider_in_scope(
+    provider: ProviderConfig, tenant_id: Optional[str], team_id: Optional[str]
+) -> bool:
+    return (
+        (provider.tenant_id is None or provider.tenant_id == tenant_id)
+        and (provider.team_id is None or provider.team_id == team_id)
+    )
+
+
 def select_provider_sequence(
     config: GatewayConfig,
     *,
     route_constraint: str = "any",
     requested_model: Optional[str] = None,
+    scope: Optional[tuple[Optional[str], Optional[str]]] = None,
 ) -> list[ProviderConfig]:
     """Return ordered provider attempts for one request.
 
@@ -434,7 +451,7 @@ def select_provider_sequence(
     a small weighted rotation for the first attempt while preserving a unique
     fallback sequence.
     """
-    providers = configured_providers(config)
+    providers = configured_providers(config, scope=scope)
     if route_constraint == "private":
         providers = [provider for provider in providers if provider.private]
     if requested_model:
@@ -471,10 +488,12 @@ def select_provider_sequence(
     return ordered
 
 
-def available_gateway_models(config: GatewayConfig) -> list[dict[str, Any]]:
+def available_gateway_models(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> list[dict[str, Any]]:
     """Return OpenAI-compatible model metadata for configured gateway routes."""
     models: dict[str, dict[str, Any]] = {}
-    for provider in configured_providers(config):
+    for provider in configured_providers(config, scope=scope):
         model_name = provider.model_name or provider.upstream_model or "*"
         models.setdefault(
             model_name,
@@ -523,12 +542,14 @@ def available_gateway_models(config: GatewayConfig) -> list[dict[str, Any]]:
     return list(models.values())
 
 
-def provider_health_snapshot(config: GatewayConfig) -> list[dict[str, Any]]:
+def provider_health_snapshot(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> list[dict[str, Any]]:
     """Return process-local provider health/routing stats."""
     with _ROUTER_LOCK:
         return [
             _PROVIDER_STATE.get(provider.name, ProviderRuntimeStats()).to_dict(provider)
-            for provider in configured_providers(config)
+            for provider in configured_providers(config, scope=scope)
         ]
 
 

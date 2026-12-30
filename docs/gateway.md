@@ -105,26 +105,36 @@ SentinelGuard includes its own gateway dashboard at:
 http://localhost:8080/admin
 ```
 
-The dashboard has two roles:
+Dashboard accounts have four roles:
 
 | Role | Access |
 | --- | --- |
-| `admin` | Read usage, create client tokens, update allowed models and metadata, rotate tokens, and enable or disable managed clients |
-| `viewer` | Read usage, provider health, and client status only |
+| `owner` | Manage dashboard accounts and access resources across all tenants and teams |
+| `admin` | Read usage and manage client tokens and provider credentials for the assigned tenant and team |
+| `member` | Read usage and resource status for the assigned tenant and team |
+| `viewer` | Read usage and resource status for the assigned tenant and team |
 
-Set dashboard credentials with environment variables:
+Provision the first owner with the existing bootstrap environment variables:
 
 ```bash
 export SENTINELGUARD_ADMIN_USERNAME="admin"
 export SENTINELGUARD_ADMIN_PASSWORD="use-a-strong-password"
-export SENTINELGUARD_VIEWER_USERNAME="viewer"
-export SENTINELGUARD_VIEWER_PASSWORD="use-a-readonly-password"
 ```
 
-If these password variables are not set, SentinelGuard creates local fallback
-users for development: `admin` / `sentinelguard` and `viewer` /
-`sentinelguard-readonly`. The dashboard shows a warning until real passwords
-are configured.
+An existing bootstrap administrator migrates to the owner role. An old built-in
+password must be replaced with a configured password before it can be used to
+bootstrap the owner. Sign in as the owner and use **Dashboard access** to
+register accounts with a tenant, team, and role. Account registration is
+owner-managed. Each account is assigned to one team.
+
+Dashboard accounts, hashed sessions, managed client tokens, and encrypted
+provider secrets are stored in **SQLite**. Set `gateway.admin_state_path` to
+use a dedicated database file. If it is unset, the gateway uses
+`gateway.state_path`, then `/tmp/sentinelguard_gateway_state.sqlite3`.
+Use a persistent file on a durable volume if the dashboard needs to survive
+container replacement. Dashboard login is required even if an old configuration
+sets `admin_auth_enabled: false`. A legacy viewer account without an assigned
+team has no team-resource access.
 
 When an admin creates or rotates a client token, SentinelGuard displays the raw
 `sgw_...` value once. After that, it stores only a hash and a masked prefix.
@@ -142,6 +152,8 @@ client in `/admin`, edit **Allowed models**, and save. For example:
 client token policy; it does not require rotating the token.
 
 Admins can also update policy actions per client from the same dashboard form.
+The key's tenant and team are set at creation. Disable the existing key and
+issue a new one to move a workload between teams.
 Use this when one app should block attacks and secrets but redact PII, while
 another app should audit PII or block PCI data. Supported actions are `block`,
 `redact`, `audit`, and `allow` for attack, secret, PII, PCI, PHI, and other
@@ -348,6 +360,18 @@ model providers:
 | Ollama | `--provider ollama` | optional `OLLAMA_API_KEY` |
 | Hugging Face router | `--provider huggingface` | `HF_TOKEN` or `HUGGINGFACE_API_KEY` |
 | vLLM, TGI, llama.cpp, private gateways | `--provider openai-compatible` | your configured key env |
+
+Set `tenant_id` and `team_id` on a provider route to restrict it to client keys
+in both scopes. A provider with only `tenant_id` is available to teams in that
+tenant. An unscoped provider is shared. Owners can manage all provider
+credentials. A team admin can manage credentials only on provider routes
+assigned to that exact tenant and team. API responses expose a masked status
+or hint for authorized managers.
+
+The gateway applies provider scope before routing and failover, and isolates
+cached responses by client key and scope. Provider discovery and health views
+exclude routes outside the authenticated scope. When scoped providers are
+configured, the unfiltered Prometheus endpoint requires an owner session.
 
 Examples:
 

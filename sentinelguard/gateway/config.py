@@ -55,6 +55,12 @@ class ProviderConfig:
     rpm: Optional[int] = None
     tpm: Optional[int] = None
     max_parallel_requests: Optional[int] = None
+    tenant_id: Optional[str] = None
+    team_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.team_id and not self.tenant_id:
+            raise ValueError("A team-scoped provider requires a tenant_id")
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ProviderConfig:
@@ -64,6 +70,8 @@ class ProviderConfig:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "name": self.name,
+            "tenant_id": self.tenant_id,
+            "team_id": self.team_id,
             "provider": self.provider,
             "model_name": self.model_name,
             "upstream_model": self.upstream_model,

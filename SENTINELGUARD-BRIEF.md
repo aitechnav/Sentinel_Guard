@@ -1,12 +1,18 @@
 # SentinelGuard
 
-**An open-source gateway for enforcing and verifying AI traffic policies**
+**An open-source, security-first AI gateway for applications and agents**
 
-SentinelGuard sits between applications and model providers. It gives security
-and platform teams one place to control which models applications can use, check
-what goes into and comes out of those models, and see which policies fired. It
-exposes an OpenAI-compatible chat API and also ships a Python package for teams
-that want to run native scanners inside their applications.
+SentinelGuard routes model requests for applications such as document
+summarizers, data extraction services, assistants, and agents. Platform teams use
+it to connect public, private, and local model providers through one
+OpenAI-compatible API, configure failover and client keys, and monitor usage and
+provider health. Developers can also run native scanners inside their
+applications through the Python package.
+
+The security focus is runtime enforcement. SentinelGuard can check model inputs
+and outputs, block or redact policy violations, and authorize MCP tool calls
+before they execute. For selected tools, it requires a separate reviewer to
+approve the exact request, which can then be used only once before it expires.
 
 ## Why a gateway matters
 
@@ -30,7 +36,7 @@ flowchart LR
     E -. "Additional text check" .-> N
 ```
 
-For chat requests, the gateway can apply mandatory native policies. Those
+For supported model requests, the gateway can apply mandatory native policies. Those
 policies can flag suspicious prompts, detect secrets and personal information,
 and block or redact content according to configuration. Virtual keys can scope
 model access. An optional NeMo check evaluates chat text after native policy and
@@ -49,8 +55,9 @@ repeatable check, and an observable result. The first focus is AIG06, guardrail
 bypass. The initial evidence covers policy selection, input and output
 enforcement, buffered streaming, cache hits, and handling an unavailable
 guardrail service. The [proposal's risk mapping](OWASP-PROPOSAL.md#gateway-risk-mapping)
-tracks other areas, including model access, management-plane protection, cache
-isolation, and tool authorization.
+tracks other areas, including model access, management-plane protection, and
+cache isolation. For AIG08, the protected MCP route checks the caller's tool
+grants and arguments before forwarding, with approval for selected tools.
 
 ## Demo and evaluation
 
@@ -60,10 +67,11 @@ lists expected behavior to verify live.
 
 | Show | Verify |
 | --- | --- |
-| A normal chat message | The provider is called and the user receives its response. |
+| An ordinary model request, such as a document summary | The provider is called and the application receives its response. |
 | A synthetic input that the configured policy is meant to block | The gateway denies the request before contacting the provider. |
 | A test response containing a policy marker, with buffered streaming requested | The output is withheld and no response text is streamed. |
 | A temporarily unavailable NeMo service in enforcement mode | The gateway returns a check-unavailable error. An input-side failure prevents the provider call. |
+| A protected MCP tool call with an approved request, followed by a changed or repeated request | Only the exact approved request reaches the executor, once. |
 
 Run effectiveness testing separately from the demo. In a test environment,
 evaluate native-only, NeMo-only, and combined detector configurations on the
@@ -75,9 +83,10 @@ Record the software and policy versions so the results can be repeated.
 
 **Evidence so far.** Automated regression tests passed, and a NeMo Guardrails
 0.25.0 smoke test confirmed input and output blocking with synthetic markers.
-The pilot covers text in chat completions. Detection effectiveness on the
-labeled corpus is pending, and structured tool arguments, images, audio, and
-alternate protocols need separate controls and validation.
+The current controls cover text on `/v1/chat/completions` and tool authorization
+on the protected MCP endpoint. Regression tests cover modified, expired, and
+reused MCP approvals. Detection effectiveness on the labeled corpus and
+coverage for images, audio, and other inference APIs are future evaluation work.
 
 [Gateway setup and NeMo smoke test](docs/gateway.md#nemo-guardrails) ·
 [Benchmarking guide](docs/benchmarking.md) ·

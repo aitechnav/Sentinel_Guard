@@ -665,6 +665,7 @@ def chat_cache_key(payload: Mapping[str, Any]) -> str:
         "tools": payload.get("tools"),
         "tool_choice": payload.get("tool_choice"),
         "response_format": payload.get("response_format"),
+        "credential_scope": payload.get("_sentinelguard_cache_scope"),
     }
     encoded = json.dumps(cacheable, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
