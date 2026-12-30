@@ -104,6 +104,10 @@ together.
 | Operations | Stable `/gateway/v1` management API, Prometheus metrics, provider health, usage accounting, privacy-safe audit logs |
 | Evaluation | Labeled security benchmark harness plus optional external benchmark downloader |
 
+See [gateway policy setup](docs/gateway.md#named-guardrails-and-sensitive-routing)
+for required guardrails and the [optional NeMo integration](docs/gateway.md#nemo-guardrails)
+for a second input and output policy check.
+
 ## Install
 
 Package mode:

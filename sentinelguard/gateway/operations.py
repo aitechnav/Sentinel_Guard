@@ -43,6 +43,7 @@ class GatewayClient:
     max_tokens: Optional[int] = None
     max_budget: Optional[float] = None
     budget_reset: Optional[str] = None
+    mcp_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -766,6 +767,7 @@ def _client_from_virtual_key(virtual_key: VirtualKeyConfig, secret: str) -> Gate
         max_tokens=virtual_key.max_tokens,
         max_budget=virtual_key.max_budget,
         budget_reset=virtual_key.budget_reset,
+        mcp_tools=virtual_key.mcp_tools,
     )
 
 

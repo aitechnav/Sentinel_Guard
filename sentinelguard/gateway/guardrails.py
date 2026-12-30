@@ -279,7 +279,7 @@ def active_guardrails(
     for guardrail in configured:
         if not guardrail.enabled:
             continue
-        if selected_names and guardrail.name not in selected_names:
+        if selected_names and guardrail.name not in selected_names and not guardrail.required:
             continue
         if not _direction_matches(guardrail.directions, direction):
             continue

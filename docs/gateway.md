@@ -227,6 +227,7 @@ gateway:
   guardrails:
     - name: privacy
       mode: enforce
+      required: true
       stages: [pre_call, post_call, passthrough]
       directions: [prompt, output]
       description: PII, secret, and prompt-security enforcement
@@ -236,6 +237,10 @@ gateway:
   sensitive_session_routing_enabled: true
   sensitive_session_ttl_seconds: 1800
 ```
+
+`required: true` keeps an enabled guardrail active in its configured stages and
+directions even when a client requests other names in a header or request body.
+Add it to each named policy that clients must always receive.
 
 When sticky sensitive-session routing is enabled, SentinelGuard can keep a
 conversation on a private provider after PII or secrets are detected. Clients can
@@ -253,6 +258,78 @@ curl http://localhost:8080/gateway/v1/guardrails/apply \
 
 The response contains the final action, named guardrail decisions, scanner
 summary, and sanitized text when available.
+
+## NeMo Guardrails
+
+SentinelGuard can send chat text to a separate NeMo Guardrails API server for a
+second policy decision. Start a private
+[NeMo Guardrails API server](https://docs.nvidia.com/nemo/guardrails/v0.25.0/run-guardrailed-inference/using-fastapi-server/run-guardrails-server)
+with a configuration that enables both input and output rails. Add the following
+to the gateway configuration file and set the URL, config ID, and model for
+your NeMo deployment.
+
+```yaml
+gateway:
+  nemo_guardrails:
+    base_url: https://nemo.internal.example
+    config_id: gateway-policy
+    model: your-configured-model
+    mode: logging_only
+    timeout_seconds: 5
+    api_key_env: SENTINELGUARD_NEMO_API_KEY
+```
+
+Set the token in the gateway environment if a reverse proxy authenticates the
+NeMo endpoint with bearer tokens. Omit `api_key_env` for a private endpoint
+without bearer authentication. Use a trusted network and configure NeMo's
+logging and any judge-model providers for the sensitivity of the content they
+will receive.
+
+For a development smoke test with NeMo 0.25, save this configuration as
+`nemo-configs/gateway-policy/config.yml`. It uses synthetic markers so it can
+verify the connection without calling a judge model.
+
+```yaml
+colang_version: "1.0"
+rails:
+  config:
+    regex_detection:
+      input:
+        patterns: ["INPUT_SMOKE_MARKER"]
+      output:
+        patterns: ["OUTPUT_SMOKE_MARKER"]
+  input:
+    flows: [regex check input]
+  output:
+    flows: [regex check output]
+```
+
+Run `nemoguardrails server --config nemo-configs --port 8001 --disable-chat-ui`
+inside a private test environment. Point the gateway to the test server, set
+`config_id: gateway-policy`, and use `mode: enforce`. A chat input containing
+`INPUT_SMOKE_MARKER` should return `nemo_blocked`. A test provider that returns
+`OUTPUT_SMOKE_MARKER` in assistant text should also trigger `nemo_blocked`.
+
+The adapter uses [`POST /v1/checks`](https://docs.nvidia.com/nemo/guardrails/reference/guardrails-api-server/checks/check-content)
+with the operator's policy ID. SentinelGuard runs the native policy first, then
+sends the text from the remaining chat messages as a single input. It checks
+assistant text across response choices before returning it, including cache hits
+and buffered streaming. Checks are skipped when there is no text in that
+direction. The NeMo integration covers chat message text on
+`/v1/chat/completions`. Tool arguments, images, audio, structured fields,
+Realtime, MCP, A2A, and the standalone apply endpoint are outside that scope.
+
+Use `logging_only` to observe NeMo decisions and latency on requests that reach
+the adapter. Switch to `enforce` to require a pass. A policy block or rewrite
+returns HTTP 400 on input and 502 on output. A failed check, missing configured
+credential, or unexpected verdict returns 503. The adapter uses the verdict
+only and does not substitute text returned by NeMo.
+
+Before replacing a native detector, evaluate both configurations independently
+on the same labeled benign and policy-violation examples. Compare detection
+recall, benign false-positive rate, p95 end-to-end latency, and failure behavior.
+Evaluate PII redaction and private-provider routing separately because those are
+gateway policy outcomes.
 
 ## Supported Providers
 
@@ -284,6 +361,85 @@ sentinelguard gateway --provider gemini --port 8080
 export MOONSHOT_API_KEY="..."
 sentinelguard gateway --provider kimi --port 8080
 ```
+
+## MCP execution authorization
+
+Enable `mcp_authorization_enabled` for an authenticated, server-to-server MCP
+endpoint. Each configured virtual key receives only the tool names and argument
+schemas in its `mcp_tools` mapping. A missing grant, invalid argument, or
+unavailable schema policy prevents forwarding. The schema is local to
+SentinelGuard and does not retrieve remote references.
+
+```yaml
+gateway:
+  mcp_gateway_enabled: true
+  mcp_authorization_enabled: true
+  mcp_upstream_url: https://tools.internal.example/mcp
+  mcp_require_approval: [update]
+  mcp_approver_key_env: SENTINELGUARD_MCP_APPROVER_KEY
+  virtual_keys:
+    - name: demo-reader
+      key_env: DEMO_READER_KEY
+      mcp_tools:
+        lookup:
+          type: object
+          properties:
+            project:
+              const: demo
+          required: [project]
+          additionalProperties: false
+        update:
+          type: object
+          properties:
+            project:
+              const: demo
+            title:
+              type: string
+              minLength: 1
+          required: [project, title]
+          additionalProperties: false
+```
+
+Direct authenticated MCP clients to `/mcp`. The policy profile accepts
+Streamable HTTP at this fixed endpoint, with tools and session methods.
+It rejects positional arrays of JSON-RPC messages and requests carrying a
+browser Origin, and accepts JSON-RPC bodies up to 128 KiB. The upstream
+server owns session identity and tool discovery. Use a private upstream or network
+access rules to route governed tool calls through SentinelGuard. The gateway
+forwards the caller's bearer token, so give each participating caller the
+credential expected by the upstream. Configure grants on YAML virtual keys.
+
+To verify the example policy, send a `tools/call` for `lookup` with
+`{"project":"demo"}` and then repeat with another synthetic project name. The
+upstream should receive just the authorized call. The MCP execution policy
+checks the action independently of any model's tool selection or text verdict.
+
+### Approve an exact tool call
+
+Set a separate secret in `SENTINELGUARD_MCP_APPROVER_KEY`. Give it only to the
+reviewer service or operator. A gateway client key cannot review approvals.
+The server owns the list of tools that require approval. When the protected
+MCP profile is enabled, the chat endpoint rejects provider-managed tool
+declarations and client-supplied approval options so those requests get an
+explicit error.
+
+1. Send the protected `tools/call` to `/mcp` with the caller's gateway key.
+   HTTP 409 with `mcp_approval_required` returns an approval ID in
+   `error.data.approval_id`. SentinelGuard has withheld the request.
+2. With the reviewer key, send `GET /gateway/v1/mcp/approvals/{approval_id}`.
+   Review the exact JSON request and caller identifier. If approved, send a
+   POST to the same URL with `{"approved":true}`.
+3. Resubmit the identical request body, caller credentials, and session
+   headers with `X-SentinelGuard-Approval-ID`. The gateway rechecks the policy
+   and consumes the approval immediately before forwarding. A modified
+   request or a second use receives HTTP 403.
+
+Approvals expire after five minutes and live in memory in a single gateway
+process. Use one gateway worker for this preview. The review response contains
+the original tool arguments, so restrict the reviewer endpoint to trusted
+operators and keep approval responses out of shared logs. If the upstream
+call times out after forwarding, confirm its outcome before requesting a new
+approval.
 
 ## Automatic Model Routing
 

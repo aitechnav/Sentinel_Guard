@@ -7,7 +7,9 @@ import json
 from contextlib import asynccontextmanager
 import logging
 import os
+import secrets
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 from sentinelguard.audit import AuditContext, build_audit_context, log_scan_detections
 from sentinelguard.core.config import GuardConfig
@@ -31,11 +33,20 @@ from sentinelguard.gateway.guardrails import (
     sensitive_route_store,
     unknown_requested_guardrails,
 )
+from sentinelguard.gateway.nemo import check_chat_text
+from sentinelguard.gateway.mcp import (
+    APPROVAL_CONTEXT_HEADERS,
+    McpApprovalStore,
+    read_mcp_message,
+    tool_call_rejection,
+    validate_mcp_policies,
+)
 from sentinelguard.gateway.operations import (
     GatewayClient,
     authenticate_gateway_request,
     check_gateway_access,
     extract_chat_usage,
+    extract_gateway_token,
     gateway_response_cache,
     gateway_usage_store,
     hash_secret,
@@ -81,6 +92,7 @@ logger = logging.getLogger(__name__)
 GATEWAY_API_VERSION = "v1"
 GATEWAY_API_STABILITY = "stable"
 
+
 try:
     from fastapi import FastAPI, HTTPException, Request, WebSocket
     from fastapi.middleware.cors import CORSMiddleware
@@ -103,6 +115,14 @@ def create_gateway_app(
         )
 
     config = gateway_config or GatewayConfig()
+    mcp_approvals = McpApprovalStore()
+    if config.mcp_require_approval and not (
+        config.mcp_gateway_enabled and config.mcp_authorization_enabled
+    ):
+        raise ValueError("MCP approvals require the MCP gateway and execution authorization")
+    if config.mcp_authorization_enabled:
+        validate_mcp_policies(config)
+        _validate_proxy_url(config.mcp_upstream_url, "mcp_upstream_url")
     guard = SentinelGuard(config=guard_config)
     usage_store = gateway_usage_store(config)
     response_cache = gateway_response_cache(config)
@@ -424,11 +444,14 @@ def create_gateway_app(
                 "message": "Copy this token now. The previous token no longer works.",
             }
 
+    @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
     @app.api_route(
         "/mcp/{path:path}",
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
-    async def mcp_passthrough(request: Request, path: str):
+    async def mcp_passthrough(request: Request, path: str = ""):
+        if config.mcp_authorization_enabled:
+            return await _authorized_mcp_request(request, path, config, guard, mcp_approvals)
         return await _passthrough_gateway_request(
             request,
             path,
@@ -438,6 +461,49 @@ def create_gateway_app(
             upstream_url=config.mcp_upstream_url,
             gateway_name="mcp",
         )
+
+    if config.mcp_authorization_enabled and config.mcp_require_approval:
+
+        @app.api_route("/gateway/v1/mcp/approvals/{approval_id}", methods=["GET", "POST"])
+        async def review_mcp_approval(request: Request, approval_id: str):
+            expected = os.getenv(config.mcp_approver_key_env)
+            supplied = extract_gateway_token(request.headers)
+            caller = authenticate_gateway_request(request.headers, config).client
+            if (
+                not expected
+                or not supplied
+                or not secrets.compare_digest(expected.encode(), supplied.encode())
+                or (caller is not None and caller.key_id != "anonymous")
+                or request.headers.get("origin") is not None
+            ):
+                return _unauthorized_response()
+            approve = request.method == "POST"
+            if approve:
+                try:
+                    decision = await request.json()
+                except (ValueError, RecursionError):
+                    decision = None
+                if (
+                    not isinstance(decision, dict)
+                    or set(decision) != {"approved"}
+                    or decision["approved"] is not True
+                ):
+                    return _gateway_error_response(
+                        400, "mcp_approval_invalid", "Explicit approval is required"
+                    )
+            approval = mcp_approvals.review(approval_id, approve=approve)
+            if approval is None:
+                return _gateway_error_response(404, "mcp_approval_not_found", "Approval not found")
+            if approve:
+                emit_gateway_event(
+                    config,
+                    "sentinelguard.mcp.approved",
+                    {
+                        "approval_id": approval_id,
+                        "client": approval["client_id"],
+                    },
+                )
+            return JSONResponse(approval, headers={"Cache-Control": "no-store"})
 
     @app.api_route(
         "/a2a/{path:path}",
@@ -481,6 +547,12 @@ def create_gateway_app(
 
         payload = await request.json()
         _validate_payload(payload)
+        if config.mcp_authorization_enabled and _uses_provider_tool_execution(payload):
+            return _gateway_error_response(
+                400,
+                "mcp_execution_endpoint_required",
+                "Use /mcp for governed tool execution",
+            )
         audit_context = build_audit_context(
             request.headers,
             payload,
@@ -586,6 +658,10 @@ def create_gateway_app(
         if not access.allowed:
             return _gateway_error_response(access.status_code, access.error_type, access.message)
 
+        rejection = await _nemo_rejection(config, upstream_payload)
+        if rejection is not None:
+            return rejection
+
         cached_body = response_cache.get(upstream_payload, config)
         if cached_body is not None:
             output_text = extract_assistant_text(cached_body)
@@ -616,6 +692,9 @@ def create_gateway_app(
             safe_output = output_decision.sanitized_text or output_text
             if config.sanitize and safe_output != output_text:
                 cached_safe_body = replace_assistant_text(cached_safe_body, safe_output)
+            rejection = await _nemo_rejection(config, cached_safe_body, output=True)
+            if rejection is not None:
+                return rejection
             _record_gateway_usage(auth.client, upstream_payload, cached_safe_body, config, "cache", True)
             record_gateway_request("cache", False, "cache_hit")
             return JSONResponse(content=cached_safe_body, status_code=200)
@@ -665,7 +744,6 @@ def create_gateway_app(
         if config.sanitize and safe_output != output_text:
             upstream_body = replace_assistant_text(upstream_body, safe_output)
 
-        response_cache.set(upstream_payload, upstream_body, config)
         _record_gateway_usage(
             auth.client,
             upstream_payload,
@@ -674,6 +752,10 @@ def create_gateway_app(
             forwarded.provider_name,
             False,
         )
+        rejection = await _nemo_rejection(config, upstream_body, output=True)
+        if rejection is not None:
+            return rejection
+        response_cache.set(upstream_payload, upstream_body, config)
         record_gateway_request(forwarded.provider, False, "passed")
         return JSONResponse(content=upstream_body, status_code=forwarded.status_code)
 
@@ -777,6 +859,10 @@ async def _handle_streaming_chat(
     if not access.allowed:
         return _gateway_error_response(access.status_code, access.error_type, access.message)
 
+    rejection = await _nemo_rejection(config, upstream_payload)
+    if rejection is not None:
+        return rejection
+
     forwarded = await forward_chat_completion_with_failover(
         upstream_payload,
         headers,
@@ -828,8 +914,216 @@ async def _handle_streaming_chat(
         forwarded.provider_name,
         False,
     )
+    rejection = await _nemo_rejection(config, upstream_body, output=True)
+    if rejection is not None:
+        return rejection
     record_gateway_request(forwarded.provider, True, "passed")
     return _streaming_response(upstream_body)
+
+
+async def _nemo_rejection(
+    config: GatewayConfig, payload: Mapping[str, Any], *, output: bool = False
+) -> Optional[JSONResponse]:
+    reason = await check_chat_text(config, payload, output=output)
+    if not reason:
+        return None
+    status = 503 if reason == "nemo_unavailable" else (502 if output else 400)
+    return _gateway_error_response(status, reason, "NeMo Guardrails check did not pass")
+
+
+async def _authorized_mcp_request(
+    request: Request,
+    path: str,
+    config: GatewayConfig,
+    guard: SentinelGuard,
+    approvals: McpApprovalStore,
+) -> Response:
+    auth = authenticate_gateway_request(request.headers, config)
+    if not auth.allowed or auth.client is None or auth.client.key_id == "anonymous":
+        return _unauthorized_response()
+    if not config.mcp_gateway_enabled or not config.mcp_upstream_url:
+        return _gateway_error_response(
+            501, "sentinelguard_mcp_gateway_not_configured", "MCP gateway is disabled"
+        )
+    if path or request.url.query or request.headers.get("origin") is not None:
+        return _gateway_error_response(
+            403, "mcp_endpoint_not_allowed", "Use the configured MCP endpoint"
+        )
+    if request.method not in {"POST", "GET", "DELETE"}:
+        return _gateway_error_response(405, "mcp_method_not_allowed", "HTTP method is not allowed")
+    if not auth.client.mcp_tools:
+        return _mcp_error(403, "mcp_access_not_granted")
+
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if len(buffer) + len(chunk) > 128 * 1024:
+            return _mcp_error(413, "mcp_message_too_large")
+        buffer.extend(chunk)
+    body = bytes(buffer)
+    if request.method != "POST":
+        if body:
+            return _mcp_error(400, "mcp_unexpected_request_body")
+        return await _proxy_configured_http(request, config.mcp_upstream_url, config, body)
+
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+        or request.headers.get("content-encoding", "identity").lower() != "identity"
+    ):
+        return _mcp_error(415, "mcp_expected_json")
+    try:
+        message = read_mcp_message(body)
+    except (ValueError, RecursionError):
+        return _mcp_error(400, "mcp_invalid_message")
+
+    reason = tool_call_rejection(message, auth.client)
+    if message.get("method") == "tools/call" or reason:
+        emit_gateway_event(
+            config,
+            "sentinelguard.mcp.authorization",
+            {
+                "client": auth.client.key_id,
+                "allowed": not reason,
+                "reason": reason or "mcp_allowed",
+            },
+        )
+    if reason:
+        record_gateway_request("mcp", False, reason)
+        return _mcp_error(
+            503 if reason == "mcp_policy_unavailable" else 403, reason, message.get("id")
+        )
+    if config.enabled:
+        text = _extract_passthrough_text(body)
+        if text:
+            result = await apply_gateway_guardrails(
+                guard=guard,
+                text=text,
+                config=config,
+                direction="prompt",
+                stage="passthrough",
+                client=auth.client,
+            )
+            if not result.allowed or (
+                result.sanitized_text is not None and result.sanitized_text != text
+            ):
+                return _mcp_error(403, "mcp_guardrail_blocked", message.get("id"))
+
+    if (
+        message.get("method") == "tools/call"
+        and message["params"]["name"] in config.mcp_require_approval
+    ):
+        if not os.getenv(config.mcp_approver_key_env):
+            return _mcp_error(503, "mcp_approver_unavailable", message["id"])
+        call = body.decode("utf-8")
+        context = tuple(request.headers.get(name, "") for name in APPROVAL_CONTEXT_HEADERS)
+        approval_id = request.headers.get("x-sentinelguard-approval-id")
+        if approval_id is None:
+            approval_id = approvals.create(auth.client.key_id, call, context)
+            if approval_id is None:
+                return _mcp_error(503, "mcp_approval_queue_full", message["id"])
+            return _mcp_error(409, "mcp_approval_required", message["id"], approval_id=approval_id)
+        if not approvals.consume(approval_id, auth.client.key_id, call, context):
+            return _mcp_error(403, "mcp_approval_invalid", message["id"])
+        emit_gateway_event(
+            config,
+            "sentinelguard.mcp.approval_consumed",
+            {
+                "approval_id": approval_id,
+                "client": auth.client.key_id,
+            },
+        )
+    return await _proxy_configured_http(request, config.mcp_upstream_url, config, body)
+
+
+def _mcp_error(
+    status: int, reason: str, request_id: Any = None, *, approval_id: Optional[str] = None
+) -> JSONResponse:
+    code = -32600 if status == 400 else -32000
+    error: dict[str, Any] = {"code": code, "message": reason}
+    if approval_id is not None:
+        error["data"] = {"approval_id": approval_id}
+    return JSONResponse(
+        status_code=status,
+        content={"jsonrpc": "2.0", "id": request_id, "error": error},
+    )
+
+
+def _validate_proxy_url(value: Optional[str], name: str) -> None:
+    url = urlsplit(value or "")
+    if (
+        not value
+        or url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or "?" in value
+        or "#" in value
+    ):
+        raise ValueError(f"{name} must be an HTTP(S) URL without credentials, query or fragment")
+
+
+async def _proxy_configured_http(
+    request: Request, target: str, config: GatewayConfig, body: bytes
+) -> Response:
+    """Relay a request to an operator-selected backend using the authenticated caller's key."""
+    httpx = _load_httpx()
+    client = httpx.AsyncClient(
+        timeout=config.timeout_seconds, follow_redirects=False, trust_env=False
+    )
+    try:
+        forwarded_headers = {
+            name: request.headers[name]
+            for name in (
+                "accept",
+                "content-type",
+                "content-encoding",
+                "mcp-protocol-version",
+                "mcp-session-id",
+                "last-event-id",
+                "idempotency-key",
+                "anthropic-version",
+                "anthropic-beta",
+            )
+            if name in request.headers
+        }
+        forwarded_headers["authorization"] = f"Bearer {extract_gateway_token(request.headers)}"
+        upstream_request = client.build_request(
+            request.method,
+            target,
+            params=request.query_params.multi_items(),
+            headers=forwarded_headers,
+            content=body,
+        )
+        upstream = await client.send(upstream_request, stream=True)
+    except BaseException as error:
+        await client.aclose()
+        if isinstance(error, (httpx.HTTPError, httpx.InvalidURL)):
+            return _gateway_error_response(
+                502, "gateway_upstream_unavailable", "Upstream request failed"
+            )
+        raise
+
+    async def relay_body():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    response_headers = {
+        name: upstream.headers[name]
+        for name in (
+            "content-type",
+            "content-encoding",
+            "content-length",
+            "cache-control",
+            "mcp-session-id",
+        )
+        if name in upstream.headers
+    }
+    return StreamingResponse(
+        relay_body(), status_code=upstream.status_code, headers=response_headers
+    )
 
 
 async def _passthrough_gateway_request(
@@ -1233,7 +1527,9 @@ def _gateway_endpoints(config: GatewayConfig) -> dict[str, list[str]]:
     if config.admin_ui_enabled:
         optional.extend(["/admin", "/admin/api/*"])
     if config.mcp_gateway_enabled:
-        optional.append("/mcp/{path}")
+        optional.append("/mcp" if config.mcp_authorization_enabled else "/mcp/{path}")
+        if config.mcp_authorization_enabled and config.mcp_require_approval:
+            optional.append("/gateway/v1/mcp/approvals/{approval_id}")
     if config.a2a_gateway_enabled:
         optional.append("/a2a/{path}")
     if config.realtime_gateway_enabled:
@@ -1248,7 +1544,6 @@ def _gateway_endpoints(config: GatewayConfig) -> dict[str, list[str]]:
         "optional": optional,
         "all": openai_compatible + stable_management + compatibility + optional,
     }
-
 
 
 def _admin_html() -> str:
@@ -2183,10 +2478,7 @@ def _warm_presidio_for_gateway() -> None:
 
 async def _warm_gateway_scanners(guard: SentinelGuard, config: GatewayConfig) -> None:
     try:
-        prompt = (
-            "Warmup request for Pat Example at warmup@example.com "
-            "or 555-123-4567."
-        )
+        prompt = "Warmup request for Pat Example at warmup@example.com " "or 555-123-4567."
         prompt_scan = await guard.scan_prompt_async(prompt)
         evaluate_prompt_policy(prompt, prompt_scan, config)
 
@@ -2305,6 +2597,20 @@ def _validate_payload(payload: Any) -> None:
         raise HTTPException(status_code=400, detail="OpenAI chat payload requires messages[]")
     if not extract_last_user_text(messages):
         raise HTTPException(status_code=400, detail="No user message text found")
+
+
+def _uses_provider_tool_execution(payload: Mapping[str, Any]) -> bool:
+    if "require_approval" in payload:
+        return True
+    tools = payload.get("tools")
+    if tools is None:
+        return False
+    return not isinstance(tools, list) or any(
+        not isinstance(tool, dict)
+        or tool.get("type") != "function"
+        or "require_approval" in tool
+        for tool in tools
+    )
 
 
 def _extract_passthrough_text(body: bytes) -> str:
