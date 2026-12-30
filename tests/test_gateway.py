@@ -516,6 +516,21 @@ class TestGatewayStableManagementApi:
 
 
 class TestGatewayGuardrailApi:
+    @pytest.mark.asyncio
+    async def test_policy_preview_excludes_network_scanner(self, monkeypatch):
+        from sentinelguard.scanners.output.url_reachability import URLReachabilityScanner
+
+        def network_scan(*args, **kwargs):
+            pytest.fail("The simulator must not send sample URLs to an external service")
+
+        monkeypatch.setattr(URLReachabilityScanner, "scan", network_scan)
+        scanner = URLReachabilityScanner()
+        guard = SentinelGuard(GuardConfig.preset_empty(), output_scanners=[scanner])
+        result, skipped = await guard.preview_scan_async("https://example.test", direction="output")
+        assert result.results == []
+        assert skipped == ["url_reachability"]
+        assert guard.output_scanner_names == ["url_reachability"]
+
     def test_guardrails_apply_endpoint_returns_named_decision(self, monkeypatch):
         fastapi_testclient = pytest.importorskip("fastapi.testclient")
 
@@ -797,7 +812,7 @@ class TestGatewayAdminDashboard:
             json={"username": "admin", "password": "admin-pass"},
         )
         assert login.status_code == 200
-        assert login.json()["user"]["role"] == "admin"
+        assert login.json()["user"]["role"] == "owner"
 
         created = client.post(
             "/admin/api/clients",
@@ -841,7 +856,7 @@ class TestGatewayAdminDashboard:
             json={
                 "allowed_models": "sentinel-auto, fast-chat, smart-chat, private-chat",
                 "tenant_id": "tenant-a",
-                "team_id": "ai-platform",
+                "team_id": "platform",
                 "user_id": "chatbot-service",
                 "policy_actions": {
                     "attack": "block",
@@ -860,7 +875,7 @@ class TestGatewayAdminDashboard:
             "smart-chat",
             "private-chat",
         ]
-        assert updated_client["team_id"] == "ai-platform"
+        assert updated_client["team_id"] == "platform"
         assert updated_client["policy_actions"] == {
             "attack": "block",
             "secret": "block",
@@ -872,7 +887,7 @@ class TestGatewayAdminDashboard:
         updated_auth = authenticate_gateway_request({"authorization": f"Bearer {raw_token}"}, config)
         assert updated_auth.allowed
         assert updated_auth.client is not None
-        assert updated_auth.client.team_id == "ai-platform"
+        assert updated_auth.client.team_id == "platform"
         assert updated_auth.client.user_id == "chatbot-service"
         assert updated_auth.client.allowed_models == (
             "sentinel-auto",

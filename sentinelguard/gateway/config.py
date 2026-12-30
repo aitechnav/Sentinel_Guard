@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -53,6 +55,12 @@ class ProviderConfig:
     rpm: Optional[int] = None
     tpm: Optional[int] = None
     max_parallel_requests: Optional[int] = None
+    tenant_id: Optional[str] = None
+    team_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.team_id and not self.tenant_id:
+            raise ValueError("A team-scoped provider requires a tenant_id")
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ProviderConfig:
@@ -62,6 +70,8 @@ class ProviderConfig:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "name": self.name,
+            "tenant_id": self.tenant_id,
+            "team_id": self.team_id,
             "provider": self.provider,
             "model_name": self.model_name,
             "upstream_model": self.upstream_model,
@@ -98,6 +108,7 @@ class VirtualKeyConfig:
     max_tokens: Optional[int] = None
     max_budget: Optional[float] = None
     budget_reset: Optional[str] = None
+    mcp_tools: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> VirtualKeyConfig:
@@ -123,6 +134,7 @@ class VirtualKeyConfig:
             "max_tokens": self.max_tokens,
             "max_budget": self.max_budget,
             "budget_reset": self.budget_reset,
+            "mcp_tools": self.mcp_tools,
         }
 
 
@@ -183,6 +195,11 @@ class GatewayGuardrailConfig:
     directions: List[str] = field(default_factory=lambda: ["prompt", "output", "passthrough"])
     scanners: List[str] = field(default_factory=list)
     description: Optional[str] = None
+    required: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.required, bool):
+            raise ValueError("Guardrail required must be a boolean")
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> GatewayGuardrailConfig:
@@ -204,7 +221,39 @@ class GatewayGuardrailConfig:
             "directions": list(self.directions),
             "scanners": list(self.scanners),
             "description": self.description,
+            "required": self.required,
         }
+
+
+@dataclass(frozen=True)
+class NemoGuardrailsConfig:
+    """Operator-selected NeMo Guardrails Checks API configuration."""
+
+    base_url: str
+    config_id: str
+    model: str
+    mode: str = "enforce"
+    timeout_seconds: float = 5.0
+    api_key_env: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        url = urlsplit(self.base_url)
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("NeMo base_url must be an HTTP(S) URL without credentials, query or fragment")
+        if not self.model.strip() or not self.config_id.strip():
+            raise ValueError("NeMo model and config_id must be non-empty")
+        if self.mode not in {"enforce", "logging_only"}:
+            raise ValueError("NeMo mode must be enforce or logging_only")
+        if not isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError("NeMo timeout_seconds must be positive and finite")
+        if self.api_key_env is not None and not self.api_key_env.strip():
+            raise ValueError("NeMo api_key_env must be a non-empty environment variable name")
 
 
 def _list_value(value: Any) -> List[str]:
@@ -315,6 +364,7 @@ class GatewayConfig:
     guardrails: List[GatewayGuardrailConfig] = field(default_factory=list)
     default_guardrail_names: List[str] = field(default_factory=list)
     guardrails_apply_endpoint_enabled: bool = True
+    nemo_guardrails: Optional[NemoGuardrailsConfig] = None
     failover_status_codes: List[int] = field(
         default_factory=lambda: [408, 409, 425, 429, 500, 502, 503, 504]
     )
@@ -333,6 +383,9 @@ class GatewayConfig:
     cache_max_entries: int = 1024
     mcp_gateway_enabled: bool = False
     mcp_upstream_url: Optional[str] = None
+    mcp_authorization_enabled: bool = False
+    mcp_require_approval: List[str] = field(default_factory=list)
+    mcp_approver_key_env: str = "SENTINELGUARD_MCP_APPROVER_KEY"
     a2a_gateway_enabled: bool = False
     a2a_upstream_url: Optional[str] = None
     realtime_gateway_enabled: bool = False
@@ -381,6 +434,9 @@ class GatewayConfig:
             for guardrail in gateway_data.pop("guardrails", []) or []
             if isinstance(guardrail, dict)
         ]
+        nemo_data = gateway_data.pop("nemo_guardrails", None)
+        if nemo_data is not None and not isinstance(nemo_data, dict):
+            raise ValueError("nemo_guardrails must be a mapping")
         default_guardrail_names = _list_value(gateway_data.get("default_guardrail_names"))
         if default_guardrail_names:
             gateway_data["default_guardrail_names"] = default_guardrail_names
@@ -398,6 +454,7 @@ class GatewayConfig:
             providers=providers,
             virtual_keys=virtual_keys,
             guardrails=guardrails,
+            nemo_guardrails=NemoGuardrailsConfig(**nemo_data) if nemo_data is not None else None,
             complexity_router=complexity_router,
             **{key: value for key, value in gateway_data.items() if key in known_fields},
         )
@@ -431,6 +488,7 @@ class GatewayConfig:
             "guardrails": [guardrail.to_dict() for guardrail in self.guardrails],
             "default_guardrail_names": list(self.default_guardrail_names),
             "guardrails_apply_endpoint_enabled": self.guardrails_apply_endpoint_enabled,
+            "nemo_guardrails": asdict(self.nemo_guardrails) if self.nemo_guardrails else None,
             "failover_status_codes": list(self.failover_status_codes),
             "health_check_enabled": self.health_check_enabled,
             "unhealthy_ttl_seconds": self.unhealthy_ttl_seconds,
@@ -447,6 +505,9 @@ class GatewayConfig:
             "cache_max_entries": self.cache_max_entries,
             "mcp_gateway_enabled": self.mcp_gateway_enabled,
             "mcp_upstream_url": self.mcp_upstream_url,
+            "mcp_authorization_enabled": self.mcp_authorization_enabled,
+            "mcp_require_approval": list(self.mcp_require_approval),
+            "mcp_approver_key_env": self.mcp_approver_key_env,
             "a2a_gateway_enabled": self.a2a_gateway_enabled,
             "a2a_upstream_url": self.a2a_upstream_url,
             "realtime_gateway_enabled": self.realtime_gateway_enabled,

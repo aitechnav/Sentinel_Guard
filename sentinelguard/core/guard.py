@@ -7,7 +7,8 @@ but focused on security scanning rather than LLM output validation.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Union
+from copy import copy
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from sentinelguard.core.config import GuardConfig, GuardMode
 from sentinelguard.core.pipeline import ScannerPipeline
@@ -264,6 +265,27 @@ class SentinelGuard:
         result = await self._output_pipeline.run_async(text, **kwargs)
         self._apply_mode(result)
         return result
+
+    async def preview_scan_async(
+        self, text: str, *, direction: str, prompt: Optional[str] = None
+    ) -> Tuple[AggregatedResult, List[str]]:
+        """Run a copy of the configured pipeline without external or custom checks."""
+        source = self._output_pipeline if direction == "output" else self._prompt_pipeline
+        pipeline = copy(source)
+        pipeline.scanners = []
+        skipped = []
+        for scanner in source.scanners:
+            if (
+                scanner.scanner_name == "url_reachability"
+                or not type(scanner).__module__.startswith("sentinelguard.scanners.")
+            ):
+                skipped.append(scanner.scanner_name)
+            else:
+                pipeline.scanners.append(scanner)
+        context = {"prompt": prompt} if direction == "output" and prompt else {}
+        result = await pipeline.run_async(text, **context)
+        self._apply_mode(result)
+        return result, skipped
 
     def validate(
         self,

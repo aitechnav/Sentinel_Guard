@@ -7,7 +7,9 @@ import json
 from contextlib import asynccontextmanager
 import logging
 import os
+import secrets
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 from sentinelguard.audit import AuditContext, build_audit_context, log_scan_detections
 from sentinelguard.core.config import GuardConfig
@@ -16,11 +18,17 @@ from sentinelguard.core.scanner import AggregatedResult
 from sentinelguard.gateway.admin import (
     ADMIN_COOKIE_NAME,
     ADMIN_ROLE,
+    OWNER_ROLE,
     AdminIdentity,
     GatewayAdminStore,
     gateway_admin_store,
 )
-from sentinelguard.gateway.config import GatewayConfig, normalize_policy_actions
+from sentinelguard.gateway.config import (
+    ALLOWED_POLICY_ACTIONS,
+    ALLOWED_POLICY_CATEGORIES,
+    GatewayConfig,
+    normalize_policy_actions,
+)
 from sentinelguard.gateway.guardrails import (
     apply_gateway_guardrails,
     guardrail_summary,
@@ -29,18 +37,27 @@ from sentinelguard.gateway.guardrails import (
     resolve_sensitive_session_key,
     sensitive_session_active,
     sensitive_route_store,
+    simulate_gateway_policy,
     unknown_requested_guardrails,
+)
+from sentinelguard.gateway.nemo import check_chat_text
+from sentinelguard.gateway.mcp import (
+    APPROVAL_CONTEXT_HEADERS,
+    McpApprovalStore,
+    read_mcp_message,
+    tool_call_rejection,
+    validate_mcp_policies,
 )
 from sentinelguard.gateway.operations import (
     GatewayClient,
     authenticate_gateway_request,
     check_gateway_access,
     extract_chat_usage,
+    extract_gateway_token,
     gateway_response_cache,
     gateway_usage_store,
     hash_secret,
     provider_for_result,
-    virtual_key_summary,
 )
 from sentinelguard.gateway.observability import emit_gateway_event
 from sentinelguard.gateway.providers import (
@@ -54,6 +71,7 @@ from sentinelguard.gateway.providers import (
     extract_last_user_text,
     forward_chat_completion_with_failover,
     iter_openai_stream_events,
+    provider_health_snapshot,
     replace_assistant_text,
     replace_last_user_text,
 )
@@ -81,6 +99,7 @@ logger = logging.getLogger(__name__)
 GATEWAY_API_VERSION = "v1"
 GATEWAY_API_STABILITY = "stable"
 
+
 try:
     from fastapi import FastAPI, HTTPException, Request, WebSocket
     from fastapi.middleware.cors import CORSMiddleware
@@ -103,6 +122,16 @@ def create_gateway_app(
         )
 
     config = gateway_config or GatewayConfig()
+    if len({provider.name for provider in config.providers}) != len(config.providers):
+        raise ValueError("Provider names must be unique across tenant and team scopes")
+    mcp_approvals = McpApprovalStore()
+    if config.mcp_require_approval and not (
+        config.mcp_gateway_enabled and config.mcp_authorization_enabled
+    ):
+        raise ValueError("MCP approvals require the MCP gateway and execution authorization")
+    if config.mcp_authorization_enabled:
+        validate_mcp_policies(config)
+        _validate_proxy_url(config.mcp_upstream_url, "mcp_upstream_url")
     guard = SentinelGuard(config=guard_config)
     usage_store = gateway_usage_store(config)
     response_cache = gateway_response_cache(config)
@@ -140,14 +169,14 @@ def create_gateway_app(
 
     @app.get("/routes")
     @app.get("/gateway/v1/routes")
-    async def routes():
-        return _routes_payload(config)
+    async def routes(request: Request):
+        return _routes_payload(config, scope=_request_scope(request, config))
 
     @app.get("/models")
     @app.get("/v1/models")
     @app.get("/gateway/v1/models")
-    async def models():
-        return _models_payload(config)
+    async def models(request: Request):
+        return _models_payload(config, scope=_request_scope(request, config))
 
     @app.get("/gateway/usage")
     @app.get("/gateway/v1/usage")
@@ -159,8 +188,8 @@ def create_gateway_app(
 
     @app.get("/gateway/provider-health")
     @app.get("/gateway/v1/provider-health")
-    async def provider_health():
-        return _provider_health_payload(config)
+    async def provider_health(request: Request):
+        return _provider_health_payload(config, scope=_request_scope(request, config))
 
     @app.get("/gateway/v1")
     @app.get("/gateway/v1/contract")
@@ -259,18 +288,47 @@ def create_gateway_app(
 
         @app.get("/admin/api/clients")
         async def admin_clients(request: Request):
-            _require_admin_user(request, admin_store, config)
-            return {"clients": _dashboard_clients(config, admin_store, usage_store)}
+            identity = _require_admin_user(request, admin_store, config)
+            return {"clients": _dashboard_clients(config, admin_store, usage_store, identity)}
+
+        @app.get("/admin/api/users")
+        async def admin_users(request: Request):
+            _require_admin_user(request, admin_store, config, required_role=OWNER_ROLE)
+            return {"users": admin_store.list_users()}
+
+        @app.post("/admin/api/users", status_code=201)
+        async def admin_create_user(request: Request):
+            _require_admin_user(request, admin_store, config, required_role=OWNER_ROLE)
+            payload = await _json_body(request)
+            try:
+                identity = admin_store.create_user(
+                    str(payload.get("username") or ""),
+                    str(payload.get("password") or ""),
+                    str(payload.get("role") or "member"),
+                    _payload_text(payload, "tenant_id") or "",
+                    _payload_text(payload, "team_id") or "",
+                )
+            except ValueError as exc:
+                return _gateway_error_response(400, "sentinelguard_admin_bad_request", str(exc))
+            return {"user": _admin_identity_payload(identity)}
 
         @app.post("/admin/api/clients")
         async def admin_create_client(request: Request):
-            _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
             payload = await _json_body(request)
+            tenant_id = _payload_text(payload, "tenant_id")
+            team_id = _payload_text(payload, "team_id")
+            if identity.role != OWNER_ROLE:
+                if (tenant_id and tenant_id != identity.tenant_id) or (
+                    team_id and team_id != identity.team_id
+                ):
+                    return _gateway_error_response(403, "sentinelguard_team_scope_denied", "Outside team scope")
+                tenant_id, team_id = identity.tenant_id, identity.team_id
             try:
                 client, token = admin_store.create_client(
                     name=str(payload.get("name") or ""),
-                    tenant_id=_payload_text(payload, "tenant_id"),
-                    team_id=_payload_text(payload, "team_id"),
+                    tenant_id=tenant_id,
+                    team_id=team_id,
                     user_id=_payload_text(payload, "user_id"),
                     allowed_models=_payload_allowed_models(payload.get("allowed_models")),
                     policy_actions=_payload_policy_actions(payload.get("policy_actions")),
@@ -293,7 +351,7 @@ def create_gateway_app(
 
         @app.patch("/admin/api/clients/{client_id}")
         async def admin_update_client(client_id: str, request: Request):
-            _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
             if not client_id.startswith("sgc_"):
                 return _gateway_error_response(
                     400,
@@ -322,7 +380,10 @@ def create_gateway_app(
                     max_tokens=_optional_int(payload.get("max_tokens")),
                     max_budget=_optional_float(payload.get("max_budget")),
                     budget_reset=_payload_update_text(payload, "budget_reset"),
+                    identity=identity,
                 )
+            except ValueError as exc:
+                return _gateway_error_response(400, "sentinelguard_admin_bad_request", str(exc))
             except KeyError:
                 return _gateway_error_response(
                     404,
@@ -331,9 +392,60 @@ def create_gateway_app(
                 )
             return {"client": _with_usage(client, usage_store)}
 
+        @app.post("/admin/api/clients/{client_id}/policy/simulate")
+        async def admin_simulate_policy(client_id: str, request: Request):
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            client = admin_store.get_client(client_id)
+            if client is None or not identity.can_access(client["tenant_id"], client["team_id"]):
+                raise HTTPException(status_code=404, detail="Gateway client not found")
+
+            body = bytearray()
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 64 * 1024:
+                    raise HTTPException(status_code=413, detail="Policy simulation body is too large")
+                body.extend(chunk)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (ValueError, RecursionError):
+                raise HTTPException(status_code=400, detail="Expected a JSON object") from None
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="Expected a JSON object")
+
+            direction = payload.get("direction", "prompt")
+            text = payload.get("text")
+            prompt = payload.get("prompt")
+            if direction not in ("prompt", "output"):
+                raise HTTPException(status_code=400, detail="Direction must be prompt or output")
+            if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+                raise HTTPException(status_code=400, detail="Provide 1–8,000 characters of sample text")
+            if prompt is not None and (
+                direction != "output" or not isinstance(prompt, str) or len(prompt) > 8000
+            ):
+                raise HTTPException(status_code=400, detail="Prompt context is supported for output and limited to 8,000 characters")
+            try:
+                text.encode("utf-8")
+                if prompt is not None:
+                    prompt.encode("utf-8")
+            except UnicodeEncodeError:
+                raise HTTPException(status_code=400, detail="Sample text must be valid Unicode") from None
+            draft = payload.get("policy_actions")
+            if not isinstance(draft, dict) or any(
+                category not in ALLOWED_POLICY_CATEGORIES
+                or not isinstance(action, str)
+                or action not in ALLOWED_POLICY_ACTIONS
+                for category, action in draft.items()
+            ):
+                raise HTTPException(status_code=400, detail="Provide a policy_actions object with supported categories and actions")
+            result = await simulate_gateway_policy(
+                guard, text, config, direction=direction, prompt=prompt,
+                current=GatewayClient(key_id=client_id, policy_actions=client["policy_actions"]),
+                draft=GatewayClient(key_id=client_id, policy_actions=draft),
+            )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
         @app.post("/admin/api/clients/{client_id}/rotate")
         async def admin_rotate_client(client_id: str, request: Request):
-            _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
             if not client_id.startswith("sgc_"):
                 return _gateway_error_response(
                     400,
@@ -341,7 +453,7 @@ def create_gateway_app(
                     "Config-managed gateway keys cannot be rotated from the dashboard",
                 )
             try:
-                client, token = admin_store.rotate_client(client_id)
+                client, token = admin_store.rotate_client(client_id, identity=identity)
             except KeyError:
                 return _gateway_error_response(
                     404,
@@ -357,18 +469,18 @@ def create_gateway_app(
 
         @app.get("/admin/api/clients/{client_id}/usage")
         async def admin_client_usage(client_id: str, request: Request):
-            _require_admin_user(request, admin_store, config)
-            return _client_usage_payload(client_id, config, admin_store, usage_store)
+            identity = _require_admin_user(request, admin_store, config)
+            return _client_usage_payload(client_id, config, admin_store, usage_store, identity)
 
         @app.get("/admin/api/providers")
         async def admin_providers(request: Request):
-            _require_admin_user(request, admin_store, config)
-            return _admin_provider_secrets_payload(config, admin_store)
+            identity = _require_admin_user(request, admin_store, config)
+            return _admin_provider_secrets_payload(config, admin_store, identity)
 
         @app.patch("/admin/api/providers/{provider_name}/secret")
         async def admin_update_provider_secret(provider_name: str, request: Request):
-            _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
-            if provider_name not in _configured_provider_names(config):
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            if provider_name not in _configured_provider_names(config, identity):
                 return _gateway_error_response(
                     404,
                     "sentinelguard_provider_not_found",
@@ -384,20 +496,20 @@ def create_gateway_app(
                 return _gateway_error_response(400, "sentinelguard_provider_secret_error", str(exc))
             return {
                 "provider_secret": provider_secret,
-                "providers": _admin_provider_secrets_payload(config, admin_store)["providers"],
+                "providers": _admin_provider_secrets_payload(config, admin_store, identity)["providers"],
             }
 
         @app.delete("/admin/api/providers/{provider_name}/secret")
         async def admin_delete_provider_secret(provider_name: str, request: Request):
-            _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
-            if provider_name not in _configured_provider_names(config):
+            identity = _require_admin_user(request, admin_store, config, required_role=ADMIN_ROLE)
+            if provider_name not in _configured_provider_names(config, identity):
                 return _gateway_error_response(
                     404,
                     "sentinelguard_provider_not_found",
                     "SentinelGuard provider route not found",
                 )
             admin_store.delete_provider_secret(provider_name)
-            return _admin_provider_secrets_payload(config, admin_store)
+            return _admin_provider_secrets_payload(config, admin_store, identity)
 
         @app.post("/gateway/v1/client/token/rotate")
         async def rotate_current_client_token(request: Request):
@@ -424,11 +536,14 @@ def create_gateway_app(
                 "message": "Copy this token now. The previous token no longer works.",
             }
 
+    @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
     @app.api_route(
         "/mcp/{path:path}",
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
-    async def mcp_passthrough(request: Request, path: str):
+    async def mcp_passthrough(request: Request, path: str = ""):
+        if config.mcp_authorization_enabled:
+            return await _authorized_mcp_request(request, path, config, guard, mcp_approvals)
         return await _passthrough_gateway_request(
             request,
             path,
@@ -438,6 +553,49 @@ def create_gateway_app(
             upstream_url=config.mcp_upstream_url,
             gateway_name="mcp",
         )
+
+    if config.mcp_authorization_enabled and config.mcp_require_approval:
+
+        @app.api_route("/gateway/v1/mcp/approvals/{approval_id}", methods=["GET", "POST"])
+        async def review_mcp_approval(request: Request, approval_id: str):
+            expected = os.getenv(config.mcp_approver_key_env)
+            supplied = extract_gateway_token(request.headers)
+            caller = authenticate_gateway_request(request.headers, config).client
+            if (
+                not expected
+                or not supplied
+                or not secrets.compare_digest(expected.encode(), supplied.encode())
+                or (caller is not None and caller.key_id != "anonymous")
+                or request.headers.get("origin") is not None
+            ):
+                return _unauthorized_response()
+            approve = request.method == "POST"
+            if approve:
+                try:
+                    decision = await request.json()
+                except (ValueError, RecursionError):
+                    decision = None
+                if (
+                    not isinstance(decision, dict)
+                    or set(decision) != {"approved"}
+                    or decision["approved"] is not True
+                ):
+                    return _gateway_error_response(
+                        400, "mcp_approval_invalid", "Explicit approval is required"
+                    )
+            approval = mcp_approvals.review(approval_id, approve=approve)
+            if approval is None:
+                return _gateway_error_response(404, "mcp_approval_not_found", "Approval not found")
+            if approve:
+                emit_gateway_event(
+                    config,
+                    "sentinelguard.mcp.approved",
+                    {
+                        "approval_id": approval_id,
+                        "client": approval["client_id"],
+                    },
+                )
+            return JSONResponse(approval, headers={"Cache-Control": "no-store"})
 
     @app.api_route(
         "/a2a/{path:path}",
@@ -462,7 +620,11 @@ def create_gateway_app(
     if config.metrics_enabled:
 
         @app.get("/metrics")
-        async def metrics():
+        async def metrics(request: Request):
+            if any(provider.tenant_id for provider in config.providers):
+                if admin_store is None:
+                    raise HTTPException(status_code=403, detail="Gateway owner login required")
+                _require_admin_user(request, admin_store, config, required_role=OWNER_ROLE)
             if not prometheus_available():
                 raise HTTPException(
                     status_code=501,
@@ -481,6 +643,12 @@ def create_gateway_app(
 
         payload = await request.json()
         _validate_payload(payload)
+        if config.mcp_authorization_enabled and _uses_provider_tool_execution(payload):
+            return _gateway_error_response(
+                400,
+                "mcp_execution_endpoint_required",
+                "Use /mcp for governed tool execution",
+            )
         audit_context = build_audit_context(
             request.headers,
             payload,
@@ -513,6 +681,7 @@ def create_gateway_app(
                 payload,
                 request.headers,
                 config,
+                scope=(auth.client.tenant_id, auth.client.team_id),
             )
             record_provider_attempts(forwarded.attempts)
             outcome = "pass_through" if forwarded.status_code < 400 else "upstream_error"
@@ -586,7 +755,17 @@ def create_gateway_app(
         if not access.allowed:
             return _gateway_error_response(access.status_code, access.error_type, access.message)
 
-        cached_body = response_cache.get(upstream_payload, config)
+        rejection = await _nemo_rejection(config, upstream_payload)
+        if rejection is not None:
+            return rejection
+
+        cache_payload = {
+            **upstream_payload,
+            "_sentinelguard_cache_scope": [
+                auth.client.tenant_id, auth.client.team_id, auth.client.key_id, route_constraint
+            ],
+        }
+        cached_body = response_cache.get(cache_payload, config)
         if cached_body is not None:
             output_text = extract_assistant_text(cached_body)
             output_guardrail = await apply_gateway_guardrails(
@@ -616,6 +795,9 @@ def create_gateway_app(
             safe_output = output_decision.sanitized_text or output_text
             if config.sanitize and safe_output != output_text:
                 cached_safe_body = replace_assistant_text(cached_safe_body, safe_output)
+            rejection = await _nemo_rejection(config, cached_safe_body, output=True)
+            if rejection is not None:
+                return rejection
             _record_gateway_usage(auth.client, upstream_payload, cached_safe_body, config, "cache", True)
             record_gateway_request("cache", False, "cache_hit")
             return JSONResponse(content=cached_safe_body, status_code=200)
@@ -625,6 +807,7 @@ def create_gateway_app(
             request.headers,
             config,
             route_constraint=route_constraint,
+            scope=(auth.client.tenant_id, auth.client.team_id),
         )
         record_provider_attempts(forwarded.attempts)
         if forwarded.status_code >= 400:
@@ -665,7 +848,6 @@ def create_gateway_app(
         if config.sanitize and safe_output != output_text:
             upstream_body = replace_assistant_text(upstream_body, safe_output)
 
-        response_cache.set(upstream_payload, upstream_body, config)
         _record_gateway_usage(
             auth.client,
             upstream_payload,
@@ -674,6 +856,10 @@ def create_gateway_app(
             forwarded.provider_name,
             False,
         )
+        rejection = await _nemo_rejection(config, upstream_body, output=True)
+        if rejection is not None:
+            return rejection
+        response_cache.set(cache_payload, upstream_body, config)
         record_gateway_request(forwarded.provider, False, "passed")
         return JSONResponse(content=upstream_body, status_code=forwarded.status_code)
 
@@ -707,6 +893,7 @@ async def _handle_streaming_chat(
             upstream_payload,
             headers,
             config,
+            scope=(client.tenant_id, client.team_id),
         )
         record_provider_attempts(forwarded.attempts)
         if forwarded.status_code >= 400:
@@ -777,11 +964,16 @@ async def _handle_streaming_chat(
     if not access.allowed:
         return _gateway_error_response(access.status_code, access.error_type, access.message)
 
+    rejection = await _nemo_rejection(config, upstream_payload)
+    if rejection is not None:
+        return rejection
+
     forwarded = await forward_chat_completion_with_failover(
         upstream_payload,
         headers,
         config,
         route_constraint=route_constraint,
+        scope=(client.tenant_id, client.team_id),
     )
     record_provider_attempts(forwarded.attempts)
     if forwarded.status_code >= 400:
@@ -828,8 +1020,216 @@ async def _handle_streaming_chat(
         forwarded.provider_name,
         False,
     )
+    rejection = await _nemo_rejection(config, upstream_body, output=True)
+    if rejection is not None:
+        return rejection
     record_gateway_request(forwarded.provider, True, "passed")
     return _streaming_response(upstream_body)
+
+
+async def _nemo_rejection(
+    config: GatewayConfig, payload: Mapping[str, Any], *, output: bool = False
+) -> Optional[JSONResponse]:
+    reason = await check_chat_text(config, payload, output=output)
+    if not reason:
+        return None
+    status = 503 if reason == "nemo_unavailable" else (502 if output else 400)
+    return _gateway_error_response(status, reason, "NeMo Guardrails check did not pass")
+
+
+async def _authorized_mcp_request(
+    request: Request,
+    path: str,
+    config: GatewayConfig,
+    guard: SentinelGuard,
+    approvals: McpApprovalStore,
+) -> Response:
+    auth = authenticate_gateway_request(request.headers, config)
+    if not auth.allowed or auth.client is None or auth.client.key_id == "anonymous":
+        return _unauthorized_response()
+    if not config.mcp_gateway_enabled or not config.mcp_upstream_url:
+        return _gateway_error_response(
+            501, "sentinelguard_mcp_gateway_not_configured", "MCP gateway is disabled"
+        )
+    if path or request.url.query or request.headers.get("origin") is not None:
+        return _gateway_error_response(
+            403, "mcp_endpoint_not_allowed", "Use the configured MCP endpoint"
+        )
+    if request.method not in {"POST", "GET", "DELETE"}:
+        return _gateway_error_response(405, "mcp_method_not_allowed", "HTTP method is not allowed")
+    if not auth.client.mcp_tools:
+        return _mcp_error(403, "mcp_access_not_granted")
+
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if len(buffer) + len(chunk) > 128 * 1024:
+            return _mcp_error(413, "mcp_message_too_large")
+        buffer.extend(chunk)
+    body = bytes(buffer)
+    if request.method != "POST":
+        if body:
+            return _mcp_error(400, "mcp_unexpected_request_body")
+        return await _proxy_configured_http(request, config.mcp_upstream_url, config, body)
+
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+        or request.headers.get("content-encoding", "identity").lower() != "identity"
+    ):
+        return _mcp_error(415, "mcp_expected_json")
+    try:
+        message = read_mcp_message(body)
+    except (ValueError, RecursionError):
+        return _mcp_error(400, "mcp_invalid_message")
+
+    reason = tool_call_rejection(message, auth.client)
+    if message.get("method") == "tools/call" or reason:
+        emit_gateway_event(
+            config,
+            "sentinelguard.mcp.authorization",
+            {
+                "client": auth.client.key_id,
+                "allowed": not reason,
+                "reason": reason or "mcp_allowed",
+            },
+        )
+    if reason:
+        record_gateway_request("mcp", False, reason)
+        return _mcp_error(
+            503 if reason == "mcp_policy_unavailable" else 403, reason, message.get("id")
+        )
+    if config.enabled:
+        text = _extract_passthrough_text(body)
+        if text:
+            result = await apply_gateway_guardrails(
+                guard=guard,
+                text=text,
+                config=config,
+                direction="prompt",
+                stage="passthrough",
+                client=auth.client,
+            )
+            if not result.allowed or (
+                result.sanitized_text is not None and result.sanitized_text != text
+            ):
+                return _mcp_error(403, "mcp_guardrail_blocked", message.get("id"))
+
+    if (
+        message.get("method") == "tools/call"
+        and message["params"]["name"] in config.mcp_require_approval
+    ):
+        if not os.getenv(config.mcp_approver_key_env):
+            return _mcp_error(503, "mcp_approver_unavailable", message["id"])
+        call = body.decode("utf-8")
+        context = tuple(request.headers.get(name, "") for name in APPROVAL_CONTEXT_HEADERS)
+        approval_id = request.headers.get("x-sentinelguard-approval-id")
+        if approval_id is None:
+            approval_id = approvals.create(auth.client.key_id, call, context)
+            if approval_id is None:
+                return _mcp_error(503, "mcp_approval_queue_full", message["id"])
+            return _mcp_error(409, "mcp_approval_required", message["id"], approval_id=approval_id)
+        if not approvals.consume(approval_id, auth.client.key_id, call, context):
+            return _mcp_error(403, "mcp_approval_invalid", message["id"])
+        emit_gateway_event(
+            config,
+            "sentinelguard.mcp.approval_consumed",
+            {
+                "approval_id": approval_id,
+                "client": auth.client.key_id,
+            },
+        )
+    return await _proxy_configured_http(request, config.mcp_upstream_url, config, body)
+
+
+def _mcp_error(
+    status: int, reason: str, request_id: Any = None, *, approval_id: Optional[str] = None
+) -> JSONResponse:
+    code = -32600 if status == 400 else -32000
+    error: dict[str, Any] = {"code": code, "message": reason}
+    if approval_id is not None:
+        error["data"] = {"approval_id": approval_id}
+    return JSONResponse(
+        status_code=status,
+        content={"jsonrpc": "2.0", "id": request_id, "error": error},
+    )
+
+
+def _validate_proxy_url(value: Optional[str], name: str) -> None:
+    url = urlsplit(value or "")
+    if (
+        not value
+        or url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or "?" in value
+        or "#" in value
+    ):
+        raise ValueError(f"{name} must be an HTTP(S) URL without credentials, query or fragment")
+
+
+async def _proxy_configured_http(
+    request: Request, target: str, config: GatewayConfig, body: bytes
+) -> Response:
+    """Relay a request to an operator-selected backend using the authenticated caller's key."""
+    httpx = _load_httpx()
+    client = httpx.AsyncClient(
+        timeout=config.timeout_seconds, follow_redirects=False, trust_env=False
+    )
+    try:
+        forwarded_headers = {
+            name: request.headers[name]
+            for name in (
+                "accept",
+                "content-type",
+                "content-encoding",
+                "mcp-protocol-version",
+                "mcp-session-id",
+                "last-event-id",
+                "idempotency-key",
+                "anthropic-version",
+                "anthropic-beta",
+            )
+            if name in request.headers
+        }
+        forwarded_headers["authorization"] = f"Bearer {extract_gateway_token(request.headers)}"
+        upstream_request = client.build_request(
+            request.method,
+            target,
+            params=request.query_params.multi_items(),
+            headers=forwarded_headers,
+            content=body,
+        )
+        upstream = await client.send(upstream_request, stream=True)
+    except BaseException as error:
+        await client.aclose()
+        if isinstance(error, (httpx.HTTPError, httpx.InvalidURL)):
+            return _gateway_error_response(
+                502, "gateway_upstream_unavailable", "Upstream request failed"
+            )
+        raise
+
+    async def relay_body():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    response_headers = {
+        name: upstream.headers[name]
+        for name in (
+            "content-type",
+            "content-encoding",
+            "content-length",
+            "cache-control",
+            "mcp-session-id",
+        )
+        if name in upstream.headers
+    }
+    return StreamingResponse(
+        relay_body(), status_code=upstream.status_code, headers=response_headers
+    )
 
 
 async def _passthrough_gateway_request(
@@ -1060,7 +1460,7 @@ def _health_payload(config: GatewayConfig, guard: SentinelGuard) -> dict[str, An
                 "priority": provider.priority,
                 "weight": provider.weight,
             }
-            for provider in configured_providers(config)
+            for provider in configured_providers(config, scope=(None, None))
         ],
         "fallback_enabled": config.fallback_enabled,
         "route_pii_to_private_provider": config.route_pii_to_private_provider,
@@ -1084,7 +1484,7 @@ def _health_payload(config: GatewayConfig, guard: SentinelGuard) -> dict[str, An
         "metrics_enabled": config.metrics_enabled,
         "audit_enabled": config.audit_enabled,
         "client_auth_enabled": _client_auth_enabled(config),
-        "virtual_keys": virtual_key_summary(config),
+        "virtual_keys": [],
         "prometheus_available": prometheus_available(),
         "model_status": model_status(),
         "prompt_scanners": guard.prompt_scanner_names,
@@ -1092,7 +1492,9 @@ def _health_payload(config: GatewayConfig, guard: SentinelGuard) -> dict[str, An
     }
 
 
-def _routes_payload(config: GatewayConfig) -> dict[str, Any]:
+def _routes_payload(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> dict[str, Any]:
     endpoints = _gateway_endpoints(config)
     return {
         "object": "sentinelguard.gateway.routes",
@@ -1106,7 +1508,7 @@ def _routes_payload(config: GatewayConfig) -> dict[str, Any]:
         "routing_strategy": config.routing_strategy,
         "complexity_router": config.complexity_router.to_dict(),
         "guardrails": guardrail_summary(config),
-        "models": available_gateway_models(config),
+        "models": available_gateway_models(config, scope=scope),
         "providers": [
             {
                 "name": provider.name,
@@ -1118,16 +1520,25 @@ def _routes_payload(config: GatewayConfig) -> dict[str, Any]:
                 "weight": provider.weight,
                 "enabled": provider.enabled,
             }
-            for provider in configured_providers(config)
+            for provider in configured_providers(config, scope=scope)
         ],
     }
 
 
-def _models_payload(config: GatewayConfig) -> dict[str, Any]:
+def _request_scope(request: Request, config: GatewayConfig) -> tuple[Optional[str], Optional[str]]:
+    if not any(provider.tenant_id for provider in config.providers):
+        return None, None
+    client = authenticate_gateway_request(request.headers, config).client
+    return (client.tenant_id, client.team_id) if client is not None else (None, None)
+
+
+def _models_payload(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> dict[str, Any]:
     return {
         "object": "list",
         "api_version": GATEWAY_API_VERSION,
-        "data": available_gateway_models(config),
+        "data": available_gateway_models(config, scope=scope),
     }
 
 
@@ -1149,13 +1560,13 @@ def _usage_payload(client: GatewayClient, usage_store: Any) -> dict[str, Any]:
     }
 
 
-def _provider_health_payload(config: GatewayConfig) -> dict[str, Any]:
-    from sentinelguard.gateway.providers import provider_health_snapshot
-
+def _provider_health_payload(
+    config: GatewayConfig, *, scope: Optional[tuple[Optional[str], Optional[str]]] = None
+) -> dict[str, Any]:
     return {
         "object": "sentinelguard.gateway.provider_health",
         "api_version": GATEWAY_API_VERSION,
-        "providers": provider_health_snapshot(config),
+        "providers": provider_health_snapshot(config, scope=scope),
     }
 
 
@@ -1233,7 +1644,9 @@ def _gateway_endpoints(config: GatewayConfig) -> dict[str, list[str]]:
     if config.admin_ui_enabled:
         optional.extend(["/admin", "/admin/api/*"])
     if config.mcp_gateway_enabled:
-        optional.append("/mcp/{path}")
+        optional.append("/mcp" if config.mcp_authorization_enabled else "/mcp/{path}")
+        if config.mcp_authorization_enabled and config.mcp_require_approval:
+            optional.append("/gateway/v1/mcp/approvals/{approval_id}")
     if config.a2a_gateway_enabled:
         optional.append("/a2a/{path}")
     if config.realtime_gateway_enabled:
@@ -1248,7 +1661,6 @@ def _gateway_endpoints(config: GatewayConfig) -> dict[str, list[str]]:
         "optional": optional,
         "all": openai_compatible + stable_management + compatibility + optional,
     }
-
 
 
 def _admin_html() -> str:
@@ -1293,7 +1705,7 @@ def _admin_html() -> str:
     h1 { font-size: 22px; margin: 0; }
     h2 { font-size: 16px; margin: 0 0 12px; }
     p { color: var(--muted); margin: 6px 0 0; }
-    button, input, select {
+    button, input, select, textarea {
       font: inherit;
     }
     button {
@@ -1308,7 +1720,7 @@ def _admin_html() -> str:
     button.primary:hover { background: var(--accent-dark); }
     button.danger { color: var(--danger); border-color: #f2b8b5; }
     button:disabled { cursor: not-allowed; opacity: .55; }
-    input, select {
+    input, select, textarea {
       width: 100%;
       min-height: 38px;
       border: 1px solid var(--line);
@@ -1318,6 +1730,8 @@ def _admin_html() -> str:
       color: var(--text);
     }
     label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
+    textarea { resize: vertical; }
+    .preview-text { margin: 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); font-size: 13px; vertical-align: top; }
     th { color: var(--muted); font-weight: 700; }
@@ -1419,8 +1833,8 @@ def _admin_html() -> str:
             <h2>Update Selected Client</h2>
             <div class="field-grid">
               <label>Allowed models <input id="editModels" placeholder="sentinel-auto, fast-chat, smart-chat, private-chat"></label>
-              <label>Tenant <input id="editTenant" placeholder="tenant-a"></label>
-              <label>Team <input id="editTeam" placeholder="platform"></label>
+              <label>Tenant <input id="editTenant" readonly></label>
+              <label>Team <input id="editTeam" readonly></label>
               <label>User owner <input id="editUser" placeholder="service-account"></label>
               <label>Budget reset <select id="editBudgetReset"><option value="">All time</option><option>daily</option><option>monthly</option></select></label>
               <label>Attack action <select id="editPolicyAttack"></select></label>
@@ -1440,6 +1854,51 @@ def _admin_html() -> str:
           <table>
             <tbody id="usageTable"></tbody>
           </table>
+        </div>
+      </section>
+
+      <section id="policySimulator" class="panel stack admin-action hidden">
+        <div>
+          <h2>Policy simulator</h2>
+          <p>Compare the saved policy with the unsaved choices in Update Selected Client. Use synthetic text.</p>
+        </div>
+        <form id="simulatePolicyForm" class="stack">
+          <label>Evaluate
+            <select id="simulationDirection">
+              <option value="prompt">Model input</option>
+              <option value="output">Model output</option>
+            </select>
+          </label>
+          <label id="simulationPromptField" class="hidden">Original prompt (optional)
+            <textarea id="simulationPrompt" rows="2" maxlength="8000"></textarea>
+          </label>
+          <label>Sample text
+            <textarea id="simulationText" rows="4" maxlength="8000" required></textarea>
+          </label>
+          <div class="actions"><button id="simulatePolicyBtn" type="submit">Run simulation</button></div>
+          <p id="simulationStatus" class="muted" role="status"></p>
+        </form>
+        <div id="simulationResult" class="stack hidden">
+          <div class="grid two">
+            <div class="stack">
+              <h2>Saved policy</h2>
+              <table><tbody id="simulationCurrent"></tbody></table>
+              <pre id="simulationCurrentText" class="preview-text hidden"></pre>
+            </div>
+            <div class="stack">
+              <h2>Draft policy</h2>
+              <table><tbody id="simulationDraft"></tbody></table>
+              <pre id="simulationDraftText" class="preview-text hidden"></pre>
+            </div>
+          </div>
+          <h2>Scanner trace</h2>
+          <div style="overflow:auto">
+            <table>
+              <thead><tr><th>Scanner</th><th>Category</th><th>Result</th><th>Risk</th></tr></thead>
+              <tbody id="simulationScanners"></tbody>
+            </table>
+          </div>
+          <p id="simulationCoverage" class="muted"></p>
         </div>
       </section>
 
@@ -1472,6 +1931,21 @@ def _admin_html() -> str:
             <tbody id="clientsTable"></tbody>
           </table>
         </div>
+      </section>
+
+      <section class="panel stack owner-action hidden">
+        <h2>Dashboard access</h2>
+        <form id="createUserForm" class="stack">
+          <div class="field-grid">
+            <label>Username <input id="newUsername" required></label>
+            <label>Password <input id="newUserPassword" type="password" autocomplete="new-password" minlength="12" required></label>
+            <label>Tenant <input id="newUserTenant" required></label>
+            <label>Team <input id="newUserTeam" required></label>
+            <label>Role <select id="newUserRole"><option value="member">Member</option><option value="viewer">Viewer</option><option value="admin">Team admin</option></select></label>
+          </div>
+          <button class="primary" type="submit">Create user</button>
+          <p id="createUserStatus" aria-live="polite"></p>
+        </form>
       </section>
 
       <section class="panel stack">
@@ -1510,6 +1984,7 @@ def _admin_html() -> str:
       ['audit', 'Audit and allow'],
       ['allow', 'Allow'],
     ];
+    let simulationVersion = 0;
 
     async function api(path, options = {}) {
       const response = await fetch(path, {
@@ -1526,6 +2001,9 @@ def _admin_html() -> str:
     }
 
     function showLogin() {
+      resetPolicySimulation();
+      $('simulationText').value = '';
+      $('simulationPrompt').value = '';
       $('loginView').classList.remove('hidden');
       $('appView').classList.add('hidden');
     }
@@ -1578,8 +2056,21 @@ def _admin_html() -> str:
       const user = state.user || { username: 'unknown', role: 'viewer' };
       $('rolePill').textContent = `${user.username} · ${user.role}`;
       document.querySelectorAll('.admin-action').forEach((node) => {
-        node.classList.toggle('hidden', user.role !== 'admin');
+        node.classList.toggle('hidden', !canManageKeys());
       });
+      document.querySelectorAll('.owner-action').forEach((node) => {
+        node.classList.toggle('hidden', user.role !== 'owner');
+      });
+      $('rolePill').textContent = [user.username, user.role, user.tenant_id, user.team_id].filter(Boolean).join(' · ');
+      for (const [id, value] of [['newTenant', user.tenant_id], ['newTeam', user.team_id]]) {
+        $(id).readOnly = user.role !== 'owner';
+        if ($(id).readOnly) $(id).value = value || '';
+      }
+    }
+
+    function canManageKeys() {
+      const user = state.user;
+      return user?.role === 'owner' || Boolean(user?.role === 'admin' && user.tenant_id && user.team_id);
     }
 
     function renderClientSelect() {
@@ -1628,7 +2119,9 @@ def _admin_html() -> str:
     }
 
     function populateEditForm(client) {
-      const editable = Boolean(client && client.managed && state.user?.role === 'admin');
+      const editable = Boolean(client && client.managed && canManageKeys());
+      resetPolicySimulation();
+      $('policySimulator').classList.toggle('hidden', !editable);
       $('editModels').value = client ? ((client.allowed_models || []).join(', ') || '*') : '';
       $('editTenant').value = client?.tenant_id || '';
       $('editTeam').value = client?.team_id || '';
@@ -1685,7 +2178,7 @@ def _admin_html() -> str:
         const selected = provider.name === selectedName ? 'selected' : '';
         return `<option value="${escapeHtml(provider.name)}" ${selected}>${escapeHtml(provider.name)} (${escapeHtml(provider.api_key_source)})</option>`;
       }).join('');
-      const canEdit = Boolean(storage.enabled && state.user?.role === 'admin' && providers.length);
+      const canEdit = Boolean(storage.enabled && canManageKeys() && providers.length);
       ['providerSecretSelect', 'providerSecretValue', 'saveProviderSecretBtn', 'deleteProviderSecretBtn'].forEach((id) => {
         $(id).disabled = !canEdit;
       });
@@ -1736,6 +2229,10 @@ def _admin_html() -> str:
 
     $('logoutBtn').addEventListener('click', async () => {
       await api('/admin/api/logout', { method: 'POST', body: '{}' }).catch(() => ({}));
+      $('tokenValue').textContent = '';
+      $('tokenBox').classList.add('hidden');
+      $('newUserPassword').value = '';
+      $('providerSecretValue').value = '';
       showLogin();
     });
 
@@ -1743,6 +2240,27 @@ def _admin_html() -> str:
     $('clientSelect').addEventListener('change', () => {
       state.selected = state.clients.find((client) => client.id === $('clientSelect').value) || null;
       renderSelectedClient();
+    });
+
+    $('createUserForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      try {
+        await api('/admin/api/users', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: $('newUsername').value,
+            password: $('newUserPassword').value,
+            tenant_id: $('newUserTenant').value,
+            team_id: $('newUserTeam').value,
+            role: $('newUserRole').value,
+          }),
+        });
+        event.target.reset();
+        $('createUserStatus').textContent = 'Dashboard user created.';
+      } catch (error) {
+        $('newUserPassword').value = '';
+        $('createUserStatus').textContent = error.message;
+      }
     });
 
     $('createForm').addEventListener('submit', async (event) => {
@@ -1842,6 +2360,84 @@ def _admin_html() -> str:
       return `${prefix}Policy${key.charAt(0).toUpperCase()}${key.slice(1)}`;
     }
 
+    function resetPolicySimulation() {
+      simulationVersion++;
+      $('simulationResult').classList.add('hidden');
+      for (const id of ['simulationCurrent', 'simulationDraft', 'simulationCurrentText',
+                        'simulationDraftText', 'simulationScanners', 'simulationCoverage',
+                        'simulationStatus']) {
+        $(id).replaceChildren();
+      }
+      $('simulatePolicyBtn').disabled = false;
+    }
+
+    function renderSimulatedDecision(id, decision) {
+      const guardrails = decision.guardrails.map((entry) =>
+        entry.name + ' · ' + entry.mode + ' · ' + entry.action);
+      $(id).innerHTML = rows({
+        'Decision': decision.action,
+        'Stage': decision.stage,
+        'Risk': decision.highest_risk,
+        'Route constraint': decision.route_constraint,
+        'Matched policy actions': mapText(decision.matched_category_actions),
+        'Guardrail decisions': guardrails.join(', ') || 'None active',
+        'Reason codes': decision.reason_codes.join(', ') || 'None',
+      });
+      const preview = $(id + 'Text');
+      preview.textContent = decision.sanitized_text || '';
+      preview.classList.toggle('hidden', !preview.textContent);
+      preview.setAttribute('aria-label', 'Sanitized output preview');
+    }
+
+    $('simulationDirection').addEventListener('change', () => {
+      $('simulationPromptField').classList.toggle('hidden', $('simulationDirection').value !== 'output');
+      resetPolicySimulation();
+    });
+    $('simulationText').addEventListener('input', resetPolicySimulation);
+    $('simulationPrompt').addEventListener('input', resetPolicySimulation);
+    $('editForm').addEventListener('change', resetPolicySimulation);
+
+    $('simulatePolicyForm').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!state.selected?.managed || !canManageKeys()) return;
+      resetPolicySimulation();
+      const version = simulationVersion;
+      const direction = $('simulationDirection').value;
+      $('simulatePolicyBtn').disabled = true;
+      $('simulationStatus').textContent = 'Evaluating sample…';
+      try {
+        const result = await api('/admin/api/clients/' + encodeURIComponent(state.selected.id) + '/policy/simulate', {
+          method: 'POST',
+          body: JSON.stringify({
+            direction,
+            text: $('simulationText').value,
+            prompt: direction === 'output' ? $('simulationPrompt').value : null,
+            policy_actions: readPolicyForm('edit'),
+          }),
+        });
+        if (version !== simulationVersion) return;
+        renderSimulatedDecision('simulationCurrent', result.current);
+        renderSimulatedDecision('simulationDraft', result.draft);
+        for (const scanner of result.scan.scanners) {
+          const row = $('simulationScanners').insertRow();
+          for (const value of [scanner.name, scanner.category, scanner.status, scanner.risk_level]) {
+            row.insertCell().textContent = value;
+          }
+        }
+        const skipped = result.skipped_scanners.concat(result.nemo_skipped ? ['NeMo'] : []);
+        $('simulationCoverage').textContent =
+          'Local native text checks. Provider routing and MCP approvals are outside this preview.' +
+          (skipped.length ? ' Skipped checks: ' + skipped.join(', ') + '.' : '') +
+          (result.sanitization_enabled ? '' : ' Gateway text replacement is disabled.');
+        $('simulationStatus').textContent = 'Simulation complete. No policy changes saved.';
+        $('simulationResult').classList.remove('hidden');
+      } catch (error) {
+        if (version === simulationVersion) $('simulationStatus').textContent = error.message;
+      } finally {
+        if (version === simulationVersion) $('simulatePolicyBtn').disabled = false;
+      }
+    });
+
     function populatePolicyForm(prefix, policy) {
       policyFields.forEach((key) => {
         const node = $(policyControlId(prefix, key));
@@ -1907,12 +2503,14 @@ def _require_admin_user(
     *,
     required_role: Optional[str] = None,
 ) -> AdminIdentity:
-    if not getattr(config, "admin_auth_enabled", True):
-        return AdminIdentity(username="admin", role=ADMIN_ROLE)
     identity = admin_store.get_session(_admin_session_token(request))
     if identity is None:
         raise HTTPException(status_code=401, detail="SentinelGuard dashboard login required")
-    if required_role == ADMIN_ROLE and identity.role != ADMIN_ROLE:
+    if required_role == OWNER_ROLE and identity.role != OWNER_ROLE:
+        raise HTTPException(status_code=403, detail="SentinelGuard dashboard owner role required")
+    if required_role == ADMIN_ROLE and not (
+        identity.role == OWNER_ROLE or (identity.role == ADMIN_ROLE and identity.tenant_id and identity.team_id)
+    ):
         raise HTTPException(status_code=403, detail="SentinelGuard dashboard admin role required")
     return identity
 
@@ -1928,7 +2526,12 @@ def _admin_session_token(request: Request) -> Optional[str]:
 
 
 def _admin_identity_payload(identity: AdminIdentity) -> dict[str, Any]:
-    return {"username": identity.username, "role": identity.role}
+    return {
+        "username": identity.username,
+        "role": identity.role,
+        "tenant_id": identity.tenant_id,
+        "team_id": identity.team_id,
+    }
 
 
 def _admin_summary_payload(
@@ -1937,7 +2540,7 @@ def _admin_summary_payload(
     usage_store: Any,
     identity: AdminIdentity,
 ) -> dict[str, Any]:
-    clients = _dashboard_clients(config, admin_store, usage_store)
+    clients = _dashboard_clients(config, admin_store, usage_store, identity)
     summary = _usage_summary(clients)
     return {
         "object": "sentinelguard.gateway.admin.summary",
@@ -1945,9 +2548,9 @@ def _admin_summary_payload(
         "user": _admin_identity_payload(identity),
         "summary": summary,
         "clients": clients,
-        "provider_health": _provider_health_payload(config)["providers"],
-        "provider_secrets": _admin_provider_secrets_payload(config, admin_store),
-        "routes": _routes_payload(config),
+        "provider_health": provider_health_snapshot(config, scope=_dashboard_scope(identity)),
+        "provider_secrets": _admin_provider_secrets_payload(config, admin_store, identity),
+        "routes": _routes_payload(config, scope=_dashboard_scope(identity)),
         "security_warnings": admin_store.security_warnings(),
         "metrics": {
             "prometheus_enabled": config.metrics_enabled,
@@ -1960,10 +2563,14 @@ def _dashboard_clients(
     config: GatewayConfig,
     admin_store: GatewayAdminStore,
     usage_store: Any,
+    identity: AdminIdentity,
 ) -> list[dict[str, Any]]:
     clients = [_with_usage(client, usage_store) for client in admin_store.list_clients()]
     clients.extend(_configured_client_summaries(config, usage_store))
-    return sorted(clients, key=lambda item: (str(item.get("source")), str(item.get("name"))))
+    visible = [
+        client for client in clients if identity.can_access(client["tenant_id"], client["team_id"])
+    ]
+    return sorted(visible, key=lambda item: (str(item.get("source")), str(item.get("name"))))
 
 
 def _configured_client_summaries(config: GatewayConfig, usage_store: Any) -> list[dict[str, Any]]:
@@ -2034,11 +2641,14 @@ def _configured_client_summaries(config: GatewayConfig, usage_store: Any) -> lis
 def _admin_provider_secrets_payload(
     config: GatewayConfig,
     admin_store: GatewayAdminStore,
+    identity: AdminIdentity,
 ) -> dict[str, Any]:
     secret_map = admin_store.list_provider_secrets()
     storage_status = admin_store.provider_secret_storage_status()
     providers = []
-    for provider in configured_providers(config):
+    for provider in configured_providers(config, scope=_dashboard_scope(identity)):
+        if not identity.can_access(provider.tenant_id, provider.team_id):
+            continue
         dashboard_secret = secret_map.get(provider.name)
         dashboard_secret_usable = bool(
             dashboard_secret
@@ -2090,6 +2700,8 @@ def _provider_secret_summary(
         configured = False
     return {
         "name": provider.name,
+        "tenant_id": provider.tenant_id,
+        "team_id": provider.team_id,
         "provider": provider.provider,
         "model_name": provider.model_name,
         "upstream_model": provider.upstream_model,
@@ -2107,8 +2719,15 @@ def _provider_secret_summary(
     }
 
 
-def _configured_provider_names(config: GatewayConfig) -> set[str]:
-    return {provider.name for provider in configured_providers(config)}
+def _dashboard_scope(identity: AdminIdentity) -> Optional[tuple[Optional[str], Optional[str]]]:
+    return None if identity.role == OWNER_ROLE else (identity.tenant_id, identity.team_id)
+
+
+def _configured_provider_names(config: GatewayConfig, identity: AdminIdentity) -> set[str]:
+    return {
+        provider.name for provider in configured_providers(config, scope=_dashboard_scope(identity))
+        if identity.can_access(provider.tenant_id, provider.team_id)
+    }
 
 
 def _with_usage(client: Mapping[str, Any], usage_store: Any) -> dict[str, Any]:
@@ -2125,8 +2744,9 @@ def _client_usage_payload(
     config: GatewayConfig,
     admin_store: GatewayAdminStore,
     usage_store: Any,
+    identity: AdminIdentity,
 ) -> dict[str, Any]:
-    for client in _dashboard_clients(config, admin_store, usage_store):
+    for client in _dashboard_clients(config, admin_store, usage_store, identity):
         if client.get("id") == client_id or client.get("key_id") == client_id:
             return {
                 "object": "sentinelguard.gateway.admin.client_usage",
@@ -2183,10 +2803,7 @@ def _warm_presidio_for_gateway() -> None:
 
 async def _warm_gateway_scanners(guard: SentinelGuard, config: GatewayConfig) -> None:
     try:
-        prompt = (
-            "Warmup request for Pat Example at warmup@example.com "
-            "or 555-123-4567."
-        )
+        prompt = "Warmup request for Pat Example at warmup@example.com " "or 555-123-4567."
         prompt_scan = await guard.scan_prompt_async(prompt)
         evaluate_prompt_policy(prompt, prompt_scan, config)
 
@@ -2305,6 +2922,20 @@ def _validate_payload(payload: Any) -> None:
         raise HTTPException(status_code=400, detail="OpenAI chat payload requires messages[]")
     if not extract_last_user_text(messages):
         raise HTTPException(status_code=400, detail="No user message text found")
+
+
+def _uses_provider_tool_execution(payload: Mapping[str, Any]) -> bool:
+    if "require_approval" in payload:
+        return True
+    tools = payload.get("tools")
+    if tools is None:
+        return False
+    return not isinstance(tools, list) or any(
+        not isinstance(tool, dict)
+        or tool.get("type") != "function"
+        or "require_approval" in tool
+        for tool in tools
+    )
 
 
 def _extract_passthrough_text(body: bytes) -> str:

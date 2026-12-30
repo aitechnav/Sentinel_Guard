@@ -75,6 +75,21 @@ def evaluate_output_policy(
     )
 
 
+def preview_category_actions(
+    result: AggregatedResult, config: GatewayConfig, direction: str, client_policy: Mapping[str, str]
+) -> dict[str, str]:
+    """Explain the action selected for each detected category before aggregation."""
+    is_output = direction == "output"
+    actions = _category_actions(
+        _failed_categories(result),
+        result,
+        client_policy,
+        block_on_fail=config.block_on_output_fail if is_output else config.block_on_prompt_fail,
+        redact_pii=config.redact_output_pii if is_output else config.redact_pii,
+    )
+    return {category: action.value for category, action in sorted(actions.items())}
+
+
 def _evaluate_policy(
     text: str,
     result: AggregatedResult,

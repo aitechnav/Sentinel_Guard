@@ -18,6 +18,7 @@ from sentinelguard.gateway.policy import (
     PolicyDecision,
     evaluate_output_policy,
     evaluate_prompt_policy,
+    preview_category_actions,
 )
 from sentinelguard.monitoring import (
     record_guardrail_decision,
@@ -197,27 +198,17 @@ async def apply_gateway_guardrails(
         started_at = time.perf_counter()
         scan = await _scan_text(guard, text, normalized_direction, prompt=prompt)
         record_scan(metric_direction or normalized_direction, scan)
-        base_decision = _evaluate_text_policy(
+        result = _decide_guardrails(
             text,
             scan,
             config,
             normalized_direction,
-            client=client,
+            normalized_stage,
+            active,
+            client,
+            started_at=started_at,
         )
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-        effective_decision = _effective_decision(base_decision, active, normalized_direction)
-        executions = tuple(
-            GuardrailExecution(
-                name=guardrail.name,
-                stage=normalized_stage,
-                direction=normalized_direction,
-                mode=_normalize_mode(guardrail.mode),
-                decision=base_decision,
-                latency_ms=elapsed_ms,
-            )
-            for guardrail in active
-        )
-        for execution in executions:
+        for execution in result.executions:
             record_guardrail_decision(
                 execution.name,
                 normalized_stage,
@@ -242,18 +233,107 @@ async def apply_gateway_guardrails(
             )
         if span is not None:
             try:
-                span.set_attribute("sentinelguard.guardrail.allowed", effective_decision.allowed)
-                span.set_attribute("sentinelguard.guardrail.action", effective_decision.action.value)
-                span.set_attribute("sentinelguard.guardrail.highest_risk", effective_decision.highest_risk)
+                span.set_attribute("sentinelguard.guardrail.allowed", result.allowed)
+                span.set_attribute("sentinelguard.guardrail.action", result.decision.action.value)
+                span.set_attribute(
+                    "sentinelguard.guardrail.highest_risk", result.decision.highest_risk
+                )
             except Exception:
                 pass
 
+    return result
+
+
+async def simulate_gateway_policy(
+    guard: SentinelGuard,
+    text: str,
+    config: GatewayConfig,
+    *,
+    direction: str,
+    prompt: Optional[str],
+    current: GatewayClient,
+    draft: GatewayClient,
+) -> dict[str, Any]:
+    """Compare current and unsaved client settings against the same local scan."""
+    stage = "post_call" if direction == "output" else "pre_call"
+    active = active_guardrails(config, stage=stage, direction=direction) if config.enabled else []
+    scan, skipped = (
+        await guard.preview_scan_async(text, direction=direction, prompt=prompt)
+        if active
+        else (AggregatedResult(is_valid=True), [])
+    )
+    decisions = {}
+    for name, client in (("current", current), ("draft", draft)):
+        if active:
+            result = _decide_guardrails(text, scan, config, direction, stage, active, client)
+        else:
+            reason = (
+                "guardrail_stage_not_configured"
+                if config.enabled
+                else "gateway_guardrails_disabled"
+            )
+            result = GuardrailApplyResult(
+                direction,
+                stage,
+                scan,
+                PolicyDecision(PolicyAction.ALLOW, direction, reason_codes=[reason]),
+            )
+        preview = result.to_dict(include_text=config.sanitize)
+        preview.pop("scan")
+        preview.pop("object")
+        preview["policy_actions"] = dict(client.policy_actions)
+        preview["matched_category_actions"] = preview_category_actions(
+            scan, config, direction, client.policy_actions
+        )
+        decisions[name] = preview
+    scan_summary = _scan_summary(scan)
+    for entry, scanner_result in zip(scan_summary["scanners"], scan.results):
+        if scanner_result.details.get("error"):
+            entry["status"] = "error"
+        else:
+            entry["status"] = "pass" if scanner_result.is_valid else "finding"
+    return {
+        "object": "sentinelguard.gateway.policy_simulation",
+        "client_id": current.key_id,
+        "direction": direction,
+        "stage": stage,
+        "scope": "local_native_text",
+        "skipped_scanners": skipped,
+        "nemo_skipped": bool(config.enabled and config.nemo_guardrails),
+        "sanitization_enabled": config.sanitize,
+        "scan": scan_summary,
+        **decisions,
+    }
+
+
+def _decide_guardrails(
+    text: str,
+    scan: AggregatedResult,
+    config: GatewayConfig,
+    direction: str,
+    stage: str,
+    active: Sequence[GatewayGuardrailConfig],
+    client: Optional[GatewayClient],
+    started_at: Optional[float] = None,
+) -> GuardrailApplyResult:
+    base_decision = _evaluate_text_policy(text, scan, config, direction, client=client)
+    latency_ms = (time.perf_counter() - started_at) * 1000 if started_at is not None else 0.0
     return GuardrailApplyResult(
-        direction=normalized_direction,
-        stage=normalized_stage,
+        direction=direction,
+        stage=stage,
         scan=scan,
-        decision=effective_decision,
-        executions=executions,
+        decision=_effective_decision(base_decision, active, direction),
+        executions=tuple(
+            GuardrailExecution(
+                name=guardrail.name,
+                stage=stage,
+                direction=direction,
+                mode=_normalize_mode(guardrail.mode),
+                decision=base_decision,
+                latency_ms=latency_ms,
+            )
+            for guardrail in active
+        ),
     )
 
 
@@ -267,7 +347,9 @@ def active_guardrails(
     """Return guardrails enabled for one stage and direction."""
     requested = {name.strip() for name in requested_guardrails if name and name.strip()}
     configured = list(config.guardrails) or [_default_guardrail()]
-    default_names = {name.strip() for name in config.default_guardrail_names if name and name.strip()}
+    default_names = {
+        name.strip() for name in config.default_guardrail_names if name and name.strip()
+    }
     if requested:
         selected_names = requested
     elif default_names:
@@ -279,7 +361,7 @@ def active_guardrails(
     for guardrail in configured:
         if not guardrail.enabled:
             continue
-        if selected_names and guardrail.name not in selected_names:
+        if selected_names and guardrail.name not in selected_names and not guardrail.required:
             continue
         if not _direction_matches(guardrail.directions, direction):
             continue

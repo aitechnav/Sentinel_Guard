@@ -121,17 +121,34 @@ POST /admin/api/login
 POST /admin/api/logout
 GET  /admin/api/me
 GET  /admin/api/summary
+GET  /admin/api/users
+POST /admin/api/users
 GET  /admin/api/clients
 POST /admin/api/clients
 PATCH /admin/api/clients/{client_id}
+POST /admin/api/clients/{client_id}/policy/simulate
 POST /admin/api/clients/{client_id}/rotate
 GET  /admin/api/clients/{client_id}/usage
 ```
 
-Dashboard sessions use an HTTP-only cookie. Admin users can create, update
-allowed models and metadata, disable, and rotate dashboard-managed client tokens.
-Viewer users can inspect usage and provider health but cannot change client
-tokens.
+Dashboard sessions use an HTTP-only cookie. User and session records are stored
+in the gateway's SQLite dashboard database. Use `gateway.admin_state_path` to
+configure its location.
+
+The owner can register a dashboard account with `POST /admin/api/users`.
+Supply `username`, `password`, `role` (`admin`, `member`, or `viewer`),
+`tenant_id`, and `team_id`. The owners can list all accounts and access
+resources across scopes. A team admin can create, update, disable, and rotate
+managed client tokens and manage provider credentials within the assigned
+tenant and team. Members and viewers have scoped, read-only access.
+
+To preview a draft, POST `direction` (`prompt` or `output`), `text`, and a
+`policy_actions` object to the simulation route. Include `prompt` as optional
+context for an output preview. The policy object is the full draft set of
+client overrides. Use an empty object to test gateway defaults. The caller
+must be an owner or an admin in the client's team. The response compares the
+saved and draft decisions and includes the shared scan trace. The request
+leaves the saved policy in place.
 
 Client tokens created from the dashboard are stored as hashes. The raw `sgw_...`
 token is returned only when it is created or rotated.

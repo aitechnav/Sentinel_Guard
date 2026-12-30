@@ -43,6 +43,7 @@ class GatewayClient:
     max_tokens: Optional[int] = None
     max_budget: Optional[float] = None
     budget_reset: Optional[str] = None
+    mcp_tools: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -664,6 +665,7 @@ def chat_cache_key(payload: Mapping[str, Any]) -> str:
         "tools": payload.get("tools"),
         "tool_choice": payload.get("tool_choice"),
         "response_format": payload.get("response_format"),
+        "credential_scope": payload.get("_sentinelguard_cache_scope"),
     }
     encoded = json.dumps(cacheable, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -766,6 +768,7 @@ def _client_from_virtual_key(virtual_key: VirtualKeyConfig, secret: str) -> Gate
         max_tokens=virtual_key.max_tokens,
         max_budget=virtual_key.max_budget,
         budget_reset=virtual_key.budget_reset,
+        mcp_tools=virtual_key.mcp_tools,
     )
 
 

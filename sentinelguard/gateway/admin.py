@@ -19,8 +19,10 @@ from sentinelguard.gateway.config import GatewayConfig, normalize_policy_actions
 from sentinelguard.gateway.operations import GatewayClient
 
 ADMIN_COOKIE_NAME = "sentinelguard_admin_session"
+OWNER_ROLE = "owner"
 ADMIN_ROLE = "admin"
 VIEWER_ROLE = "viewer"
+MEMBER_ROLE = "member"
 _PASSWORD_ITERATIONS = 200_000
 _ADMIN_STORE_CACHE: dict[str, "GatewayAdminStore"] = {}
 
@@ -31,6 +33,15 @@ class AdminIdentity:
 
     username: str
     role: str
+    tenant_id: Optional[str] = None
+    team_id: Optional[str] = None
+
+    def can_access(self, tenant_id: Optional[str], team_id: Optional[str]) -> bool:
+        return self.role == OWNER_ROLE or bool(
+            self.tenant_id
+            and self.team_id
+            and (self.tenant_id, self.team_id) == (tenant_id, team_id)
+        )
 
 
 @dataclass(frozen=True)
@@ -107,7 +118,6 @@ class GatewayAdminStore:
         self.config = config
         self.path = _admin_state_path(config)
         self._lock = threading.RLock()
-        self._sessions: dict[str, tuple[AdminIdentity, int]] = {}
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         self._seed_default_users()
@@ -118,19 +128,24 @@ class GatewayAdminStore:
             return None
         with self._lock:
             row = self._conn().execute(
-                "SELECT username, password_hash, role FROM gateway_admin_users WHERE username = ?",
+                "SELECT * FROM gateway_admin_users WHERE username = ?",
                 (username,),
             ).fetchone()
         if row is None or not _verify_password(password, str(row["password_hash"])):
             return None
-        return AdminIdentity(username=str(row["username"]), role=str(row["role"]))
+        return _identity_from_row(row)
 
     def create_session(self, identity: AdminIdentity) -> str:
         token = secrets.token_urlsafe(32)
         ttl = max(300, int(getattr(self.config, "admin_session_ttl_seconds", 28800) or 28800))
         expires_at = int(time.time()) + ttl
         with self._lock:
-            self._sessions[token] = (identity, expires_at)
+            with self._conn() as conn:
+                conn.execute("DELETE FROM gateway_admin_sessions WHERE expires_at <= ?", (int(time.time()),))
+                conn.execute(
+                    "INSERT INTO gateway_admin_sessions VALUES (?, ?, ?)",
+                    (_hash_token(token), identity.username, expires_at),
+                )
         return token
 
     def get_session(self, token: Optional[str]) -> Optional[AdminIdentity]:
@@ -138,34 +153,51 @@ class GatewayAdminStore:
             return None
         now = int(time.time())
         with self._lock:
-            session = self._sessions.get(token)
-            if session is None:
-                return None
-            identity, expires_at = session
-            if expires_at <= now:
-                self._sessions.pop(token, None)
-                return None
-            return identity
+            row = self._conn().execute(
+                """
+                SELECT users.* FROM gateway_admin_sessions AS sessions
+                JOIN gateway_admin_users AS users ON sessions.username = users.username
+                WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+                """,
+                (_hash_token(token), now),
+            ).fetchone()
+        return _identity_from_row(row) if row else None
 
     def delete_session(self, token: Optional[str]) -> None:
         if not token:
             return
         with self._lock:
-            self._sessions.pop(token, None)
+            with self._conn() as conn:
+                conn.execute("DELETE FROM gateway_admin_sessions WHERE token_hash = ?", (_hash_token(token),))
 
     def list_users(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn().execute(
-                "SELECT username, role, created_at FROM gateway_admin_users ORDER BY username"
+                "SELECT username, role, tenant_id, team_id, created_at FROM gateway_admin_users ORDER BY username"
             ).fetchall()
-        return [
-            {
-                "username": str(row["username"]),
-                "role": str(row["role"]),
-                "created_at": int(row["created_at"]),
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in rows]
+
+    def create_user(
+        self, username: str, password: str, role: str, tenant_id: str, team_id: str
+    ) -> AdminIdentity:
+        username, tenant_id, team_id = username.strip(), tenant_id.strip(), team_id.strip()
+        if not username or not tenant_id or not team_id or len(password) < 12:
+            raise ValueError("Provide a username, tenant, team, and password of at least 12 characters")
+        if role not in {ADMIN_ROLE, MEMBER_ROLE, VIEWER_ROLE}:
+            raise ValueError("Role must be admin, member, or viewer")
+        try:
+            with self._lock, self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO gateway_admin_users
+                    (username, password_hash, role, created_at, tenant_id, team_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (username, _hash_password(password), role, int(time.time()), tenant_id, team_id),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("Dashboard username already exists") from exc
+        return AdminIdentity(username, role, tenant_id, team_id)
 
     def has_clients(self) -> bool:
         with self._lock:
@@ -344,24 +376,26 @@ class GatewayAdminStore:
             raise RuntimeError("Failed to create gateway client")
         return client, raw_token
 
-    def rotate_client(self, client_id: str) -> tuple[dict[str, Any], str]:
+    def rotate_client(
+        self, client_id: str, *, identity: Optional[AdminIdentity] = None
+    ) -> tuple[dict[str, Any], str]:
         raw_token = generate_gateway_token()
         now = int(time.time())
-        with self._lock:
-            cursor = self._conn().execute(
+        clause, values = _client_scope(identity)
+        with self._lock, self._conn() as conn:
+            cursor = conn.execute(
                 """
                 UPDATE gateway_clients
                 SET token_hash = ?, token_prefix = ?, rotated_at = ?, updated_at = ?
                 WHERE id = ?
-                """,
-                (_hash_token(raw_token), _token_prefix(raw_token), now, now, client_id),
+                """ + clause,
+                (_hash_token(raw_token), _token_prefix(raw_token), now, now, client_id, *values),
             )
-            self._conn().commit()
             if cursor.rowcount != 1:
                 raise KeyError("Gateway client not found")
-        client = self.get_client(client_id)
-        if client is None:
-            raise KeyError("Gateway client not found")
+            client = _stored_token_from_row(
+                conn.execute("SELECT * FROM gateway_clients WHERE id = ?", (client_id,)).fetchone()
+            ).to_dict()
         return client, raw_token
 
     def update_client(
@@ -378,18 +412,22 @@ class GatewayAdminStore:
         max_tokens: Optional[int] = None,
         max_budget: Optional[float] = None,
         budget_reset: Optional[str] = None,
+        identity: Optional[AdminIdentity] = None,
     ) -> dict[str, Any]:
         existing = self.get_client(client_id)
         if existing is None:
             raise KeyError("Gateway client not found")
+        if identity is not None and not identity.can_access(existing["tenant_id"], existing["team_id"]):
+            raise KeyError("Gateway client not found")
+        if (
+            tenant_id is not None and _blank_to_none(tenant_id) != existing["tenant_id"]
+            or team_id is not None and _blank_to_none(team_id) != existing["team_id"]
+        ):
+            raise ValueError("Create a new client key to change its tenant or team")
 
         updates: dict[str, Any] = {"updated_at": int(time.time())}
         if enabled is not None:
             updates["enabled"] = 1 if enabled else 0
-        if tenant_id is not None:
-            updates["tenant_id"] = _blank_to_none(tenant_id)
-        if team_id is not None:
-            updates["team_id"] = _blank_to_none(team_id)
         if user_id is not None:
             updates["user_id"] = _blank_to_none(user_id)
         if allowed_models is not None:
@@ -412,17 +450,17 @@ class GatewayAdminStore:
             updates["budget_reset"] = _blank_to_none(budget_reset)
 
         assignments = ", ".join(f"{column} = ?" for column in updates)
-        values = list(updates.values()) + [client_id]
-        with self._lock:
-            self._conn().execute(
-                f"UPDATE gateway_clients SET {assignments} WHERE id = ?",
-                values,
+        clause, scope_values = _client_scope(identity)
+        with self._lock, self._conn() as conn:
+            cursor = conn.execute(
+                f"UPDATE gateway_clients SET {assignments} WHERE id = ?" + clause,
+                (*updates.values(), client_id, *scope_values),
             )
-            self._conn().commit()
-        updated = self.get_client(client_id)
-        if updated is None:
-            raise KeyError("Gateway client not found")
-        return updated
+            if cursor.rowcount != 1:
+                raise KeyError("Gateway client not found")
+            return _stored_token_from_row(
+                conn.execute("SELECT * FROM gateway_clients WHERE id = ?", (client_id,)).fetchone()
+            ).to_dict()
 
     def security_warnings(self) -> list[str]:
         warnings = []
@@ -438,11 +476,11 @@ class GatewayAdminStore:
         )
         if not os.getenv(admin_password_env):
             warnings.append(
-                f"Admin dashboard is using the built-in local password. Set {admin_password_env}."
+                f"Set {admin_password_env} to provision a dashboard owner on a new deployment."
             )
         if not os.getenv(viewer_password_env):
             warnings.append(
-                f"Read-only dashboard user is using the built-in local password. Set {viewer_password_env}."
+                "Provision team-scoped accounts from the dashboard owner account."
             )
         return warnings
 
@@ -468,12 +506,41 @@ class GatewayAdminStore:
             "SENTINELGUARD_VIEWER_PASSWORD",
         )
         admin_username = os.getenv(admin_username_env, "admin")
-        admin_password = os.getenv(admin_password_env, "sentinelguard")
+        admin_password = os.getenv(admin_password_env)
+        if admin_password == "sentinelguard":
+            admin_password = None
         viewer_username = os.getenv(viewer_username_env, "viewer")
-        viewer_password = os.getenv(viewer_password_env, "sentinelguard-readonly")
+        viewer_password = os.getenv(viewer_password_env)
         now = int(time.time())
-        self._insert_user_if_missing(admin_username, admin_password, ADMIN_ROLE, now)
-        if viewer_username != admin_username:
+        with self._lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT 1 FROM gateway_admin_users WHERE role = ?", (OWNER_ROLE,)
+            ).fetchone()
+            existing = conn.execute(
+                "SELECT * FROM gateway_admin_users WHERE username = ?", (admin_username,)
+            ).fetchone()
+            if (
+                owner is None
+                and existing
+                and existing["role"] == ADMIN_ROLE
+                and existing["tenant_id"] is None
+                and existing["team_id"] is None
+            ):
+                legacy_password = existing["password_hash"]
+                if _verify_password("sentinelguard", legacy_password):
+                    legacy_password = _hash_password(admin_password) if admin_password else None
+                if legacy_password:
+                    conn.execute(
+                        "UPDATE gateway_admin_users SET role = ?, password_hash = ? WHERE username = ?",
+                        (OWNER_ROLE, legacy_password, admin_username),
+                    )
+            elif owner is None and existing is None and admin_password:
+                conn.execute(
+                    "INSERT INTO gateway_admin_users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+                    (admin_username, _hash_password(admin_password), OWNER_ROLE, now),
+                )
+        if viewer_password and viewer_username != admin_username:
             self._insert_user_if_missing(viewer_username, viewer_password, VIEWER_ROLE, now)
 
     def _insert_user_if_missing(
@@ -551,6 +618,17 @@ class GatewayAdminStore:
                 "policy_actions_json",
                 "TEXT NOT NULL DEFAULT '{}'",
             )
+            self._ensure_column("gateway_admin_users", "tenant_id", "TEXT")
+            self._ensure_column("gateway_admin_users", "team_id", "TEXT")
+            self._conn().execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_admin_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                )
+                """
+            )
             self._conn().commit()
 
     def _ensure_column(self, table_name: str, column_name: str, definition: str) -> None:
@@ -570,6 +648,16 @@ class GatewayAdminStore:
             conn.row_factory = sqlite3.Row
             self._connection = conn
         return conn
+
+
+def _identity_from_row(row: sqlite3.Row) -> AdminIdentity:
+    return AdminIdentity(row["username"], row["role"], row["tenant_id"], row["team_id"])
+
+
+def _client_scope(identity: Optional[AdminIdentity]) -> tuple[str, tuple]:
+    if identity is None or identity.role == OWNER_ROLE:
+        return "", ()
+    return " AND tenant_id = ? AND team_id = ?", (identity.tenant_id, identity.team_id)
 
 
 def gateway_admin_store(config: GatewayConfig) -> GatewayAdminStore:
